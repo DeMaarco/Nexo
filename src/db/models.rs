@@ -1,0 +1,267 @@
+use serde::{Deserialize, Serialize};
+
+use crate::providers::ToolCall;
+
+/// Proveedores soportados por la aplicación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    OpenRouter,
+}
+
+impl ProviderKind {
+    pub const ALL: [ProviderKind; 4] = [
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::Gemini,
+        ProviderKind::OpenRouter,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProviderKind::OpenAi => "openai",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::Gemini => "gemini",
+            ProviderKind::OpenRouter => "openrouter",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "openai" => Some(ProviderKind::OpenAi),
+            "anthropic" => Some(ProviderKind::Anthropic),
+            "gemini" => Some(ProviderKind::Gemini),
+            "openrouter" => Some(ProviderKind::OpenRouter),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ProviderKind::OpenAi => "OpenAI",
+            ProviderKind::Anthropic => "Anthropic",
+            ProviderKind::Gemini => "Google Gemini",
+            ProviderKind::OpenRouter => "OpenRouter",
+        }
+    }
+
+    /// Modelo de chat sugerido cuando el usuario aún no configuró uno.
+    pub fn suggested_chat_model(&self) -> &'static str {
+        match self {
+            ProviderKind::OpenAi => "gpt-6.2-astra",
+            ProviderKind::Anthropic => "claude-opus-5-5",
+            ProviderKind::Gemini => "gemini-3.8-flash",
+            ProviderKind::OpenRouter => "openai/gpt-5.2",
+        }
+    }
+
+    /// Modelo de imágenes sugerido (None si el proveedor no genera imágenes).
+    pub fn suggested_image_model(&self) -> Option<&'static str> {
+        match self {
+            ProviderKind::OpenAi => Some("gpt-image-2.6-flare"),
+            ProviderKind::Anthropic => None,
+            ProviderKind::Gemini => Some("gemini-nano-banana-2.1"),
+            ProviderKind::OpenRouter => Some("bytedance-seed/seedream-4.5"),
+        }
+    }
+}
+
+/// Fila de `provider_keys`.
+#[derive(Debug, Clone)]
+pub struct ProviderKey {
+    pub provider: ProviderKind,
+    pub api_key: String,
+    pub default_chat_model: String,
+    pub default_image_model: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationMode {
+    Chat,
+    Code,
+}
+
+impl ConversationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConversationMode::Chat => "chat",
+            ConversationMode::Code => "code",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        if value == "code" {
+            ConversationMode::Code
+        } else {
+            ConversationMode::Chat
+        }
+    }
+}
+
+/// Fila de `conversations`.
+#[derive(Debug, Clone)]
+pub struct Conversation {
+    pub id: String,
+    pub mode: ConversationMode,
+    pub title: String,
+    pub workspace_path: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "system" => Role::System,
+            "assistant" => Role::Assistant,
+            "tool" => Role::Tool,
+            _ => Role::User,
+        }
+    }
+}
+
+/// Contenido serializado en la columna `messages.content`.
+///
+/// Se guarda como JSON para conservar llamadas a herramientas y sus resultados
+/// sin ambigüedad al reconstruir el historial para cualquier proveedor.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MessageBody {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+impl MessageBody {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn from_json(raw: &str) -> Self {
+        serde_json::from_str(raw).unwrap_or_else(|_| MessageBody::text(raw))
+    }
+}
+
+/// Fila de `messages`.
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub id: String,
+    pub conversation_id: String,
+    pub role: Role,
+    pub body: MessageBody,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Document,
+}
+
+impl AttachmentKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AttachmentKind::Image => "image",
+            AttachmentKind::Document => "document",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        if value == "image" {
+            AttachmentKind::Image
+        } else {
+            AttachmentKind::Document
+        }
+    }
+}
+
+/// Fila de `attachments`.
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub id: String,
+    pub message_id: String,
+    pub kind: AttachmentKind,
+    pub file_path: String,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    Chart,
+    Image,
+    File,
+}
+
+impl ArtifactKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArtifactKind::Chart => "chart",
+            ArtifactKind::Image => "image",
+            ArtifactKind::File => "file",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "chart" => ArtifactKind::Chart,
+            "image" => ArtifactKind::Image,
+            _ => ArtifactKind::File,
+        }
+    }
+}
+
+/// Fila de `artifacts`.
+#[derive(Debug, Clone)]
+pub struct Artifact {
+    pub id: String,
+    pub message_id: String,
+    pub kind: ArtifactKind,
+    pub title: String,
+    pub payload_json: Option<String>,
+    pub file_path: Option<String>,
+}
+
+/// Fila de `generated_images`.
+#[derive(Debug, Clone)]
+pub struct GeneratedImage {
+    pub id: String,
+    pub prompt: String,
+    pub provider: String,
+    pub model: String,
+    pub file_path: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub created_at: String,
+}

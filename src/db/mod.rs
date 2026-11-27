@@ -1,0 +1,465 @@
+pub mod models;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rusqlite::{Connection, params};
+
+use models::*;
+
+const MIGRATIONS: &str = r#"
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS provider_keys (
+    provider TEXT PRIMARY KEY,
+    api_key TEXT NOT NULL,
+    default_chat_model TEXT NOT NULL,
+    default_image_model TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    title TEXT NOT NULL,
+    workspace_path TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    payload_json TEXT,
+    file_path TEXT,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS generated_images (
+    id TEXT PRIMARY KEY,
+    prompt TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    created_at TEXT NOT NULL
+);
+"#;
+
+pub type DbResult<T> = Result<T, String>;
+
+fn err(e: rusqlite::Error) -> String {
+    e.to_string()
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn now() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+/// Conexión SQLite compartida entre el hilo de UI y las tareas de Tokio.
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl gpui::Global for Db {}
+
+impl Db {
+    pub fn open(path: &Path) -> DbResult<Self> {
+        let conn = Connection::open(path).map_err(err)?;
+        conn.execute_batch(MIGRATIONS).map_err(err)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // ---------------------------------------------------------------- provider_keys
+
+    pub fn provider_keys(&self) -> DbResult<Vec<ProviderKey>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT provider, api_key, default_chat_model, default_image_model, enabled
+                 FROM provider_keys",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let provider: String = row.get(0)?;
+                Ok((
+                    provider,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(err)?;
+        let mut keys = Vec::new();
+        for row in rows {
+            let (provider, api_key, chat, image, enabled) = row.map_err(err)?;
+            if let Some(provider) = ProviderKind::parse(&provider) {
+                keys.push(ProviderKey {
+                    provider,
+                    api_key,
+                    default_chat_model: chat,
+                    default_image_model: image,
+                    enabled: enabled != 0,
+                });
+            }
+        }
+        keys.sort_by_key(|k| ProviderKind::ALL.iter().position(|p| *p == k.provider));
+        Ok(keys)
+    }
+
+    pub fn provider_key(&self, provider: ProviderKind) -> DbResult<Option<ProviderKey>> {
+        Ok(self
+            .provider_keys()?
+            .into_iter()
+            .find(|k| k.provider == provider))
+    }
+
+    pub fn upsert_provider_key(&self, key: &ProviderKey) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO provider_keys (provider, api_key, default_chat_model, default_image_model, enabled)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(provider) DO UPDATE SET
+                    api_key = excluded.api_key,
+                    default_chat_model = excluded.default_chat_model,
+                    default_image_model = excluded.default_image_model,
+                    enabled = excluded.enabled",
+                params![
+                    key.provider.as_str(),
+                    key.api_key,
+                    key.default_chat_model,
+                    key.default_image_model,
+                    key.enabled as i64
+                ],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- conversations
+
+    pub fn create_conversation(
+        &self,
+        mode: ConversationMode,
+        title: &str,
+        workspace_path: Option<&str>,
+    ) -> DbResult<Conversation> {
+        let conversation = Conversation {
+            id: new_id(),
+            mode,
+            title: title.to_string(),
+            workspace_path: workspace_path.map(str::to_string),
+            created_at: now(),
+        };
+        self.lock()
+            .execute(
+                "INSERT INTO conversations (id, mode, title, workspace_path, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    conversation.id,
+                    conversation.mode.as_str(),
+                    conversation.title,
+                    conversation.workspace_path,
+                    conversation.created_at
+                ],
+            )
+            .map_err(err)?;
+        Ok(conversation)
+    }
+
+    pub fn rename_conversation(&self, id: &str, title: &str) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "UPDATE conversations SET title = ?1 WHERE id = ?2",
+                params![title, id],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn conversations(
+        &self,
+        mode: ConversationMode,
+        workspace_path: Option<&str>,
+    ) -> DbResult<Vec<Conversation>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, mode, title, workspace_path, created_at FROM conversations
+                 WHERE mode = ?1 AND (?2 IS NULL OR workspace_path = ?2)
+                 ORDER BY created_at DESC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![mode.as_str(), workspace_path], |row| {
+                Ok(Conversation {
+                    id: row.get(0)?,
+                    mode: ConversationMode::parse(&row.get::<_, String>(1)?),
+                    title: row.get(2)?,
+                    workspace_path: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    // ---------------------------------------------------------------- messages
+
+    pub fn insert_message(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        body: &MessageBody,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> DbResult<Message> {
+        let message = Message {
+            id: new_id(),
+            conversation_id: conversation_id.to_string(),
+            role,
+            body: body.clone(),
+            provider: provider.map(str::to_string),
+            model: model.map(str::to_string),
+            created_at: now(),
+        };
+        self.lock()
+            .execute(
+                "INSERT INTO messages (id, conversation_id, role, content, provider, model, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    message.id,
+                    message.conversation_id,
+                    message.role.as_str(),
+                    message.body.to_json(),
+                    message.provider,
+                    message.model,
+                    message.created_at
+                ],
+            )
+            .map_err(err)?;
+        Ok(message)
+    }
+
+    pub fn messages(&self, conversation_id: &str) -> DbResult<Vec<Message>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, role, content, provider, model, created_at
+                 FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![conversation_id], |row| {
+                Ok(Message {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    role: Role::parse(&row.get::<_, String>(2)?),
+                    body: MessageBody::from_json(&row.get::<_, String>(3)?),
+                    provider: row.get(4)?,
+                    model: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    // ---------------------------------------------------------------- attachments
+
+    pub fn insert_attachment(
+        &self,
+        message_id: &str,
+        kind: AttachmentKind,
+        file_path: &str,
+        mime_type: &str,
+    ) -> DbResult<Attachment> {
+        let attachment = Attachment {
+            id: new_id(),
+            message_id: message_id.to_string(),
+            kind,
+            file_path: file_path.to_string(),
+            mime_type: mime_type.to_string(),
+        };
+        self.lock()
+            .execute(
+                "INSERT INTO attachments (id, message_id, kind, file_path, mime_type)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    attachment.id,
+                    attachment.message_id,
+                    attachment.kind.as_str(),
+                    attachment.file_path,
+                    attachment.mime_type
+                ],
+            )
+            .map_err(err)?;
+        Ok(attachment)
+    }
+
+    pub fn attachments_for_conversation(&self, conversation_id: &str) -> DbResult<Vec<Attachment>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id, a.message_id, a.kind, a.file_path, a.mime_type
+                 FROM attachments a JOIN messages m ON m.id = a.message_id
+                 WHERE m.conversation_id = ?1",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![conversation_id], |row| {
+                Ok(Attachment {
+                    id: row.get(0)?,
+                    message_id: row.get(1)?,
+                    kind: AttachmentKind::parse(&row.get::<_, String>(2)?),
+                    file_path: row.get(3)?,
+                    mime_type: row.get(4)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    // ---------------------------------------------------------------- artifacts
+
+    pub fn insert_artifact(
+        &self,
+        message_id: &str,
+        kind: ArtifactKind,
+        title: &str,
+        payload_json: Option<&str>,
+        file_path: Option<&str>,
+    ) -> DbResult<Artifact> {
+        let artifact = Artifact {
+            id: new_id(),
+            message_id: message_id.to_string(),
+            kind,
+            title: title.to_string(),
+            payload_json: payload_json.map(str::to_string),
+            file_path: file_path.map(str::to_string),
+        };
+        self.lock()
+            .execute(
+                "INSERT INTO artifacts (id, message_id, kind, title, payload_json, file_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    artifact.id,
+                    artifact.message_id,
+                    artifact.kind.as_str(),
+                    artifact.title,
+                    artifact.payload_json,
+                    artifact.file_path
+                ],
+            )
+            .map_err(err)?;
+        Ok(artifact)
+    }
+
+    pub fn artifacts_for_conversation(&self, conversation_id: &str) -> DbResult<Vec<Artifact>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id, a.message_id, a.kind, a.title, a.payload_json, a.file_path
+                 FROM artifacts a JOIN messages m ON m.id = a.message_id
+                 WHERE m.conversation_id = ?1 ORDER BY a.rowid ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![conversation_id], |row| {
+                Ok(Artifact {
+                    id: row.get(0)?,
+                    message_id: row.get(1)?,
+                    kind: ArtifactKind::parse(&row.get::<_, String>(2)?),
+                    title: row.get(3)?,
+                    payload_json: row.get(4)?,
+                    file_path: row.get(5)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    // ---------------------------------------------------------------- generated_images
+
+    pub fn insert_generated_image(&self, image: &GeneratedImage) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO generated_images (id, prompt, provider, model, file_path, width, height, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    image.id,
+                    image.prompt,
+                    image.provider,
+                    image.model,
+                    image.file_path,
+                    image.width,
+                    image.height,
+                    image.created_at
+                ],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn generated_images(&self) -> DbResult<Vec<GeneratedImage>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, prompt, provider, model, file_path, width, height, created_at
+                 FROM generated_images ORDER BY created_at DESC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(GeneratedImage {
+                    id: row.get(0)?,
+                    prompt: row.get(1)?,
+                    provider: row.get(2)?,
+                    model: row.get(3)?,
+                    file_path: row.get(4)?,
+                    width: row.get(5)?,
+                    height: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+}
