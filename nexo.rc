@@ -1,0 +1,2 @@
+// GPUI carga el icono de la ventana (y de la barra de tareas) con el ID 1.
+1 ICON "assets/app-icon.ico"

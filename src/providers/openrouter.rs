@@ -19,13 +19,25 @@ fn model_cache() -> &'static Mutex<HashMap<String, Capabilities>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// `supported_parameters` de los modelos de imágenes, por id.
+fn image_params_cache() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Parámetros de generación que acepta un modelo de imágenes (si se conocen).
+pub fn image_parameters(model: &str) -> Option<Vec<String>> {
+    image_params_cache().lock().ok()?.get(model).cloned()
+}
+
 fn has(list: &Value, item: &str) -> bool {
     list.as_array()
         .is_some_and(|items| items.iter().any(|v| v.as_str() == Some(item)))
 }
 
-async fn refresh_model_cache() -> Result<usize, String> {
-    let mut found = HashMap::new();
+async fn refresh_model_cache() -> Result<Vec<ModelInfo>, String> {
+    let mut found: HashMap<String, Capabilities> = HashMap::new();
+    let mut listed: Vec<(i64, ModelInfo)> = Vec::new();
     for url in [
         format!("{BASE_URL}/models"),
         format!("{BASE_URL}/models?output_modalities=image"),
@@ -40,21 +52,71 @@ async fn refresh_model_cache() -> Result<usize, String> {
             let Some(id) = model.get("id").and_then(Value::as_str) else {
                 continue;
             };
+            if found.contains_key(id) {
+                continue;
+            }
             let architecture = &model["architecture"];
-            found.insert(
-                id.to_string(),
-                Capabilities {
-                    supports_streaming: true,
-                    supports_vision: has(&architecture["input_modalities"], "image"),
-                    supports_tools: has(&model["supported_parameters"], "tools"),
-                    supports_image_generation: has(&architecture["output_modalities"], "image"),
-                },
-            );
+            let capabilities = Capabilities {
+                supports_streaming: true,
+                supports_vision: has(&architecture["input_modalities"], "image"),
+                supports_tools: has(&model["supported_parameters"], "tools"),
+                supports_image_generation: has(&architecture["output_modalities"], "image"),
+            };
+            found.insert(id.to_string(), capabilities);
+            if capabilities.supports_image_generation
+                && let Some(params) = model["supported_parameters"].as_array()
+                && let Ok(mut cache) = image_params_cache().lock()
+            {
+                cache.insert(
+                    id.to_string(),
+                    params
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect(),
+                );
+            }
+            let chat = has(&architecture["output_modalities"], "text");
+            let image = capabilities.supports_image_generation;
+            if chat || image {
+                listed.push(
+                    (model.get("created").and_then(Value::as_i64).unwrap_or(0), {
+                        let label = model.get("name").and_then(Value::as_str).unwrap_or(id);
+                        let mut info = ModelInfo::new(id, label);
+                        info.context_window = model
+                            .get("context_length")
+                            .or_else(|| model.pointer("/top_provider/context_length"))
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize);
+                        info.chat = chat && !id.contains("codex");
+                        info.code = chat;
+                        info.image = image;
+                        // `supported_efforts`: null = todos; ausente = sin selección de esfuerzo.
+                        let reasoning = &model["reasoning"];
+                        if let Some(efforts) = reasoning.get("supported_efforts") {
+                            info.efforts = match efforts.as_array() {
+                                Some(list) => list
+                                    .iter()
+                                    .rev()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect(),
+                                None => ["low", "medium", "high"].map(String::from).to_vec(),
+                            };
+                        }
+                        info.default_effort = reasoning
+                            .get("default_effort")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        info
+                    }),
+                );
+            }
         }
     }
-    let count = found.len();
     model_cache().lock().unwrap().extend(found);
-    Ok(count)
+    listed.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(listed.into_iter().map(|(_, m)| m).collect())
 }
 
 pub struct OpenRouterProvider {
@@ -114,10 +176,22 @@ impl LlmProvider for OpenRouterProvider {
     ) -> BoxFuture<'static, Result<ImageOutput, String>> {
         let api_key = self.api_key.clone();
         Box::pin(async move {
+            let mut body = json!({ "model": request.model, "prompt": request.prompt });
+            for key in [
+                "aspect_ratio",
+                "resolution",
+                "quality",
+                "background",
+                "output_format",
+            ] {
+                if let Some(value) = request.option(key) {
+                    body[key] = Value::String(value.to_string());
+                }
+            }
             let mut builder = http()
                 .post(format!("{BASE_URL}/images"))
                 .bearer_auth(&api_key)
-                .json(&json!({ "model": request.model, "prompt": request.prompt }));
+                .json(&body);
             for (name, value) in Self::headers() {
                 builder = builder.header(name, value);
             }
@@ -147,18 +221,12 @@ impl LlmProvider for OpenRouterProvider {
         })
     }
 
-    fn test_connection(&self) -> BoxFuture<'static, Result<String, String>> {
+    fn list_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, String>> {
         let api_key = self.api_key.clone();
         Box::pin(async move {
-            let value =
-                send_json(http().get(format!("{BASE_URL}/key")).bearer_auth(&api_key)).await?;
-            let label = value
-                .pointer("/data/label")
-                .and_then(Value::as_str)
-                .unwrap_or("clave válida")
-                .to_string();
-            let models = refresh_model_cache().await.unwrap_or(0);
-            Ok(format!("Conexión correcta: {label} ({models} modelos)"))
+            // Valida la clave (el listado de modelos es público).
+            send_json(http().get(format!("{BASE_URL}/key")).bearer_auth(&api_key)).await?;
+            refresh_model_cache().await
         })
     }
 }

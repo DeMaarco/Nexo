@@ -131,6 +131,14 @@ impl LlmProvider for GeminiProvider {
     ) -> BoxFuture<'static, Result<ImageOutput, String>> {
         let api_key = self.api_key.clone();
         Box::pin(async move {
+            let mut image_config = json!({
+                "aspectRatio": request
+                    .option("aspect_ratio")
+                    .unwrap_or(request.size.aspect_ratio()),
+            });
+            if let Some(size) = request.option("image_size") {
+                image_config["imageSize"] = Value::String(size.to_string());
+            }
             let value = send_json(
                 http()
                     .post(format!(
@@ -142,7 +150,7 @@ impl LlmProvider for GeminiProvider {
                         "contents": [{ "parts": [{ "text": request.prompt }] }],
                         "generationConfig": {
                             "responseModalities": ["IMAGE"],
-                            "imageConfig": { "aspectRatio": request.size.aspect_ratio() }
+                            "imageConfig": image_config
                         }
                     })),
             )
@@ -170,20 +178,67 @@ impl LlmProvider for GeminiProvider {
         })
     }
 
-    fn test_connection(&self) -> BoxFuture<'static, Result<String, String>> {
+    fn list_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, String>> {
         let api_key = self.api_key.clone();
         Box::pin(async move {
-            let value = send_json(
-                http()
+            let mut models = Vec::new();
+            let mut page_token: Option<String> = None;
+            loop {
+                let mut request = http()
                     .get(format!("{BASE_URL}/models"))
-                    .header("x-goog-api-key", &api_key),
-            )
-            .await?;
-            let count = value
-                .get("models")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            Ok(format!("Conexión correcta ({count} modelos disponibles)"))
+                    .query(&[("pageSize", "1000")])
+                    .header("x-goog-api-key", &api_key);
+                if let Some(token) = &page_token {
+                    request = request.query(&[("pageToken", token.as_str())]);
+                }
+                let value = send_json(request).await?;
+                for model in value
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(name) = model.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let id = name.trim_start_matches("models/").to_string();
+                    let generates = model
+                        .get("supportedGenerationMethods")
+                        .and_then(Value::as_array)
+                        .is_some_and(|m| m.iter().any(|v| v.as_str() == Some("generateContent")));
+                    if !generates || is_auxiliary_model(&id) {
+                        continue;
+                    }
+                    let image = id.contains("image") || id.contains("nano-banana");
+                    let label = model
+                        .get("displayName")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_string();
+                    let thinking = model.get("thinking").and_then(Value::as_bool) == Some(true);
+                    let mut info = ModelInfo::new(id, label);
+                    info.context_window = model
+                        .get("inputTokenLimit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    info.chat = !image;
+                    info.code = !image;
+                    info.image = image;
+                    if thinking {
+                        info.efforts = ["low", "medium", "high"].map(String::from).to_vec();
+                    }
+                    models.push(info);
+                }
+                page_token = value
+                    .get("nextPageToken")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string);
+                if page_token.is_none() {
+                    break;
+                }
+            }
+            Ok(models)
         })
     }
 }
@@ -265,6 +320,9 @@ fn build_body(request: &ChatRequest) -> Value {
     }
 
     let mut body = json!({ "contents": contents });
+    if let Some(effort) = &request.effort {
+        body["generationConfig"] = json!({ "thinkingConfig": { "thinkingLevel": effort } });
+    }
     if !system.is_empty() {
         body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
     }

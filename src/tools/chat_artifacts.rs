@@ -203,6 +203,29 @@ pub fn save_generated_image(
     Ok(image)
 }
 
+/// Pautas de formato: Nexo muestra las respuestas con Markdown.
+const RESPONSE_STYLE: &str = "Estilo de la respuesta (se muestra como Markdown):\n\
+    - Escribe de forma natural y cercana, como lo contaría una persona que sabe del tema: \
+    ve directo a lo que importa, sin preámbulos ni frases de relleno.\n\
+    - Prefiere párrafos cortos y bien escritos a esquemas. Usa negrita sólo para algún dato \
+    clave, listas sólo para enumeraciones reales y títulos (##) sólo en respuestas largas.\n\
+    - Usa tablas sólo cuando compares varias cosas en varias columnas.\n\
+    - Bloques de código sólo para código.\n\
+    - Si consultaste la web, puedes terminar con la fuente como enlace Markdown, en una línea discreta.\n\n\
+    Tiempo meteorológico: si el usuario pregunta por el tiempo o la previsión de un lugar y \
+    tienes datos reales, empieza la respuesta con un bloque de código con lenguaje `weather` \
+    que contenga sólo este JSON (Nexo lo muestra como una tarjeta visual):\n\
+    ```weather\n\
+    {\"location\": \"Granada, España\", \"now\": {\"temp\": 7, \"sky\": \"clear\", \"text\": \"Despejado\", \
+    \"night\": true}, \"days\": [{\"day\": \"Vie\", \"sky\": \"clear\", \"text\": \"Despejado\", \
+    \"max\": 14, \"min\": -2, \"rain\": 0}], \"source\": \"AEMET\"}\n\
+    ```\n\
+    `sky` es uno de: clear, partly, cloudy, rain, storm, snow, fog. `days` va desde hoy, un \
+    elemento por día (hasta 8), con el día abreviado (Hoy, Sáb, Dom…). Omite `now` si no \
+    conoces la temperatura actual y `night` si no sabes si allí es de noche. Después de la \
+    tarjeta, en lugar de una tabla, resume en uno o dos párrafos lo que se nota: tendencia, \
+    días de lluvia o frío, y un consejo práctico.";
+
 /// Ejecutor de herramientas del Modo Chat.
 pub struct ChatToolExecutor {
     pub db: Db,
@@ -212,15 +235,30 @@ pub struct ChatToolExecutor {
 
 impl ToolExecutor for ChatToolExecutor {
     fn system_prompt(&self) -> String {
-        "Eres un asistente útil dentro de una aplicación de escritorio. Responde en el idioma del usuario. \
-         Cuando el usuario pida crear o dibujar una imagen, usa la herramienta `generate_image`. \
-         Cuando pida visualizar datos (gráfico de barras, líneas o tarta), usa `render_native_chart`. \
-         Tras usar una herramienta, comenta brevemente el resultado."
-            .to_string()
+        format!(
+            "Eres un asistente útil dentro de una aplicación de escritorio. Responde en el idioma \
+             del usuario. Cuando el usuario pida crear o dibujar una imagen, usa la herramienta \
+             `generate_image`. Cuando pida visualizar datos (gráfico de barras, líneas o tarta), \
+             usa `render_native_chart`. Tras usar una herramienta, comenta brevemente el \
+             resultado.\n\n{RESPONSE_STYLE}"
+        )
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
         tool_specs()
+    }
+
+    fn codex_settings(&self) -> crate::providers::codex::CodexTurnSettings {
+        crate::providers::codex::CodexTurnSettings {
+            cwd: self.paths.root.clone(),
+            permissions: None,
+            instructions: Some(format!(
+                "Estás respondiendo dentro de Nexo, una aplicación de chat. Responde en el \
+                     idioma del usuario. No modifiques archivos ni ejecutes comandos. No dibujes \
+                     gráficos con texto o ASCII.\
+                     \n\n{RESPONSE_STYLE}"
+            )),
+        }
     }
 
     fn execute(
@@ -273,6 +311,7 @@ async fn generate_image(
             model: target.model.clone(),
             prompt: prompt.clone(),
             size,
+            options: Default::default(),
         })
         .await?;
     let kind = target.provider.kind();

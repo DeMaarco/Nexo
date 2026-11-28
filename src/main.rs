@@ -12,11 +12,16 @@ mod workspace {
 }
 mod ui {
     pub mod app_shell;
+    pub mod assets;
     pub mod chart_canvas;
     pub mod chat_view;
     pub mod code_view;
+    pub mod code_widgets;
     pub mod images_view;
+    pub mod markdown;
     pub mod settings_view;
+    pub mod usage;
+    pub mod weather_card;
 }
 
 use std::path::PathBuf;
@@ -27,7 +32,7 @@ use gpui::{
 };
 
 use db::Db;
-use ui::app_shell::{AppShell, bind_text_input_keys};
+use ui::app_shell::{AppShell, CatalogHandle, ModelCatalog, bind_text_input_keys};
 
 pub const APP_NAME: &str = "Nexo";
 
@@ -74,12 +79,26 @@ impl AppPaths {
 
 /// Runtime de Tokio compartido: red, streaming y procesos se ejecutan aquí y
 /// se comunican con el hilo de UI de GPUI mediante canales.
-pub struct TokioRuntime(Arc<tokio::runtime::Runtime>);
+pub struct TokioRuntime(Option<Arc<tokio::runtime::Runtime>>);
 
 impl gpui::Global for TokioRuntime {}
 
+impl Drop for TokioRuntime {
+    /// Al salir no se espera a las lecturas bloqueantes (p. ej. la tubería de Codex).
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take().and_then(|rt| Arc::try_unwrap(rt).ok()) {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 pub fn tokio_handle(cx: &App) -> tokio::runtime::Handle {
-    cx.global::<TokioRuntime>().0.handle().clone()
+    cx.global::<TokioRuntime>()
+        .0
+        .as_ref()
+        .expect("runtime de Tokio")
+        .handle()
+        .clone()
 }
 
 fn main() {
@@ -90,33 +109,44 @@ fn main() {
         .build()
         .expect("iniciar runtime de Tokio");
 
-    Application::new().run(move |cx: &mut App| {
-        cx.set_global(paths);
-        cx.set_global(db);
-        cx.set_global(TokioRuntime(Arc::new(runtime)));
-        bind_text_input_keys(cx);
+    Application::new()
+        .with_assets(ui::assets::Assets)
+        .run(move |cx: &mut App| {
+            ui::assets::load_fonts(cx);
+            cx.set_global(paths);
+            cx.set_global(db);
+            cx.set_global(TokioRuntime(Some(Arc::new(runtime))));
+            bind_text_input_keys(cx);
+            let catalog = cx.new(|_| ModelCatalog::default());
+            cx.set_global(CatalogHandle(catalog));
+            let usage = cx.new(|_| ui::usage::AccountUsage::new());
+            cx.set_global(ui::usage::UsageHandle(usage));
 
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(APP_NAME.into()),
+            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // Barra de título propia: se oculta la del sistema y la app dibuja
+                    // la suya (zonas de arrastre y botones de ventana en `app_shell`).
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(APP_NAME.into()),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    window_min_size: Some(size(px(900.), px(600.))),
                     ..Default::default()
-                }),
-                window_min_size: Some(size(px(900.), px(600.))),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| AppShell::new(window, cx)),
-        )
-        .expect("abrir ventana principal");
+                },
+                |window, cx| cx.new(|cx| AppShell::new(window, cx)),
+            )
+            .expect("abrir ventana principal");
+            ui::usage::AccountUsage::refresh_global(cx);
 
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        cx.activate(true);
-    });
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
 }

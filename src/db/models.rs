@@ -9,15 +9,31 @@ pub enum ProviderKind {
     Anthropic,
     Gemini,
     OpenRouter,
+    /// Cuenta de ChatGPT conectada mediante el Codex oficial de OpenAI (OAuth).
+    ChatGpt,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 4] = [
+    pub const ALL: [ProviderKind; 5] = [
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::Gemini,
+        ProviderKind::OpenRouter,
+        ProviderKind::ChatGpt,
+    ];
+
+    /// Proveedores que se configuran con API key.
+    pub const WITH_API_KEY: [ProviderKind; 4] = [
         ProviderKind::OpenAi,
         ProviderKind::Anthropic,
         ProviderKind::Gemini,
         ProviderKind::OpenRouter,
     ];
+
+    /// Se autentica con una cuenta (OAuth gestionado por Codex) en lugar de API key.
+    pub fn uses_account(&self) -> bool {
+        matches!(self, ProviderKind::ChatGpt)
+    }
 
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -25,6 +41,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Gemini => "gemini",
             ProviderKind::OpenRouter => "openrouter",
+            ProviderKind::ChatGpt => "chatgpt",
         }
     }
 
@@ -34,6 +51,7 @@ impl ProviderKind {
             "anthropic" => Some(ProviderKind::Anthropic),
             "gemini" => Some(ProviderKind::Gemini),
             "openrouter" => Some(ProviderKind::OpenRouter),
+            "chatgpt" => Some(ProviderKind::ChatGpt),
             _ => None,
         }
     }
@@ -44,6 +62,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => "Anthropic",
             ProviderKind::Gemini => "Google Gemini",
             ProviderKind::OpenRouter => "OpenRouter",
+            ProviderKind::ChatGpt => "ChatGPT (cuenta)",
         }
     }
 
@@ -54,6 +73,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => "claude-opus-5-5",
             ProviderKind::Gemini => "gemini-3.8-flash",
             ProviderKind::OpenRouter => "openai/gpt-5.2",
+            ProviderKind::ChatGpt => "gpt-5.6-terra",
         }
     }
 
@@ -64,6 +84,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => None,
             ProviderKind::Gemini => Some("gemini-nano-banana-2.1"),
             ProviderKind::OpenRouter => Some("bytedance-seed/seedream-4.5"),
+            ProviderKind::ChatGpt => Some("gpt-5.6-terra"),
         }
     }
 }
@@ -107,7 +128,17 @@ pub struct Conversation {
     pub id: String,
     pub mode: ConversationMode,
     pub title: String,
+    /// Modo Código: carpeta de trabajo. Modo Chat: id del espacio de trabajo
+    /// (`None` = espacio general).
     pub workspace_path: Option<String>,
+    pub created_at: String,
+}
+
+/// Fila de `chat_workspaces`: espacio de trabajo que agrupa conversaciones del Modo Chat.
+#[derive(Debug, Clone)]
+pub struct ChatWorkspace {
+    pub id: String,
+    pub name: String,
     pub created_at: String,
 }
 
@@ -264,4 +295,14 @@ pub struct GeneratedImage {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub created_at: String,
+}
+
+/// Resumen de los mensajes antiguos de una conversación compactada.
+#[derive(Debug, Clone)]
+pub struct ConversationSummary {
+    pub summary: String,
+    /// Último mensaje incluido en el resumen; los posteriores se envían tal cual.
+    pub last_message_id: String,
+    /// Mensajes que cubre el resumen.
+    pub summarized: usize,
 }

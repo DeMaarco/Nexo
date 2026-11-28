@@ -153,21 +153,61 @@ impl LlmProvider for AnthropicProvider {
         Box::pin(async { Err("Anthropic no soporta generación de imágenes".to_string()) })
     }
 
-    fn test_connection(&self) -> BoxFuture<'static, Result<String, String>> {
+    fn list_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, String>> {
         let api_key = self.api_key.clone();
         Box::pin(async move {
-            let value = send_json(
-                http()
+            let mut models = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let mut request = http()
                     .get(format!("{BASE_URL}/models"))
+                    .query(&[("limit", "1000")])
                     .header("x-api-key", &api_key)
-                    .header("anthropic-version", API_VERSION),
-            )
-            .await?;
-            let count = value
-                .get("data")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            Ok(format!("Conexión correcta ({count} modelos disponibles)"))
+                    .header("anthropic-version", API_VERSION);
+                if let Some(after_id) = &after {
+                    request = request.query(&[("after_id", after_id.as_str())]);
+                }
+                let value = send_json(request).await?;
+                for model in value
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(id) = model.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let label = model
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(id);
+                    let mut info = ModelInfo::new(id, label);
+                    info.context_window = model
+                        .get("max_input_tokens")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    // Niveles de esfuerzo que el modelo declara en sus capacidades.
+                    let effort = &model["capabilities"]["effort"];
+                    info.efforts = ["low", "medium", "high", "xhigh", "max"]
+                        .into_iter()
+                        .filter(|level| effort[*level]["supported"].as_bool() == Some(true))
+                        .map(String::from)
+                        .collect();
+                    models.push(info);
+                }
+                let has_more = value
+                    .get("has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                after = value
+                    .get("last_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if !has_more || after.is_none() {
+                    break;
+                }
+            }
+            Ok(models)
         })
     }
 }
@@ -255,6 +295,9 @@ fn build_body(request: &ChatRequest) -> Value {
     });
     if !system.is_empty() {
         body["system"] = Value::String(system);
+    }
+    if let Some(effort) = &request.effort {
+        body["output_config"] = json!({ "effort": effort });
     }
     if !request.tools.is_empty() {
         body["tools"] = request

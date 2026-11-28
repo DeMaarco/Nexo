@@ -2,7 +2,10 @@
 //! router multi-proveedor (incluida la redirección de generación de imágenes).
 
 pub mod anthropic;
+pub mod codex;
+pub mod context;
 pub mod gemini;
+pub mod image_options;
 pub mod openai;
 pub mod openrouter;
 
@@ -85,6 +88,8 @@ pub struct ChatRequest {
     pub system: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolSpec>,
+    /// Esfuerzo de razonamiento (valor nativo del proveedor); `None` = predeterminado.
+    pub effort: Option<String>,
 }
 
 /// Eventos emitidos durante el streaming de una respuesta.
@@ -104,8 +109,6 @@ pub enum ImageSize {
 }
 
 impl ImageSize {
-    pub const ALL: [ImageSize; 3] = [ImageSize::Square, ImageSize::Landscape, ImageSize::Portrait];
-
     pub fn as_str(&self) -> &'static str {
         match self {
             ImageSize::Square => "1024x1024",
@@ -131,11 +134,90 @@ impl ImageSize {
     }
 }
 
+/// Modelo disponible en un proveedor, clasificado por uso.
+#[derive(Debug, Clone)]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+    /// Apto para conversación (Modo Chat).
+    pub chat: bool,
+    /// Apto para programación (Modo Código).
+    pub code: bool,
+    /// Genera imágenes (Modo Imágenes).
+    pub image: bool,
+    /// Niveles de esfuerzo de razonamiento admitidos (valores nativos del proveedor).
+    pub efforts: Vec<String>,
+    /// Esfuerzo que aplica el proveedor si no se indica ninguno.
+    pub default_effort: Option<String>,
+    /// Tokens de entrada que admite el modelo, si el proveedor lo publica.
+    pub context_window: Option<usize>,
+}
+
+impl ModelInfo {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            chat: true,
+            code: true,
+            image: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            context_window: None,
+        }
+    }
+}
+
+/// Etiqueta legible de un nivel de esfuerzo.
+pub fn effort_label(effort: &str) -> String {
+    match effort {
+        "none" => "Sin razonamiento".into(),
+        "minimal" => "Mínimo".into(),
+        "low" => "Bajo".into(),
+        "medium" => "Medio".into(),
+        "high" => "Alto".into(),
+        "xhigh" => "Muy alto".into(),
+        "max" => "Máximo".into(),
+        "ultra" => "Ultra".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Modelos que no sirven ni para chat ni para imágenes (embeddings, audio, etc.).
+pub(crate) fn is_auxiliary_model(id: &str) -> bool {
+    const AUX: [&str; 12] = [
+        "embedding",
+        "embed",
+        "tts",
+        "whisper",
+        "transcribe",
+        "audio",
+        "realtime",
+        "moderation",
+        "aqa",
+        "davinci",
+        "babbage",
+        "search",
+    ];
+    let id = id.to_ascii_lowercase();
+    AUX.iter().any(|w| id.contains(w))
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageRequest {
     pub model: String,
     pub prompt: String,
+    /// Tamaño genérico (se usa cuando `options` no fija uno propio del modelo).
     pub size: ImageSize,
+    /// Opciones propias del modelo elegidas en el Modo Imágenes
+    /// (ver `image_options`); vacío = valores por defecto del proveedor.
+    pub options: image_options::ImageOptionValues,
+}
+
+impl ImageRequest {
+    pub fn option(&self, key: &str) -> Option<&str> {
+        self.options.get(key).map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -166,8 +248,8 @@ pub trait LlmProvider: Send + Sync {
         request: ImageRequest,
     ) -> BoxFuture<'static, Result<ImageOutput, String>>;
 
-    /// Verifica que la API key sea válida.
-    fn test_connection(&self) -> BoxFuture<'static, Result<String, String>>;
+    /// Lista los modelos disponibles con la API key (sirve también de test de conexión).
+    fn list_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, String>>;
 }
 
 pub fn create_provider(kind: ProviderKind, api_key: &str) -> Arc<dyn LlmProvider> {
@@ -177,6 +259,7 @@ pub fn create_provider(kind: ProviderKind, api_key: &str) -> Arc<dyn LlmProvider
         ProviderKind::Anthropic => Arc::new(anthropic::AnthropicProvider::new(api_key)),
         ProviderKind::Gemini => Arc::new(gemini::GeminiProvider::new(api_key)),
         ProviderKind::OpenRouter => Arc::new(openrouter::OpenRouterProvider::new(api_key)),
+        ProviderKind::ChatGpt => Arc::new(codex::CodexProvider),
     }
 }
 
@@ -196,7 +279,7 @@ pub fn resolve_image_target(db: &Db, active: Option<ProviderKind>) -> Result<Ima
         keys.iter().find(|k| {
             k.provider == kind
                 && k.enabled
-                && !k.api_key.trim().is_empty()
+                && (kind.uses_account() || !k.api_key.trim().is_empty())
                 && kind != ProviderKind::Anthropic
                 && k.default_image_model
                     .as_deref()
@@ -207,6 +290,7 @@ pub fn resolve_image_target(db: &Db, active: Option<ProviderKind>) -> Result<Ima
         ProviderKind::OpenAi,
         ProviderKind::Gemini,
         ProviderKind::OpenRouter,
+        ProviderKind::ChatGpt,
     ]);
     for kind in order {
         if let Some(key) = usable(kind) {
@@ -353,6 +437,132 @@ const MAX_AGENT_STEPS: usize = 12;
 pub struct DiffLine {
     pub tag: similar::ChangeTag,
     pub text: String,
+    /// Número de línea (1-based) en la versión original, si existe.
+    pub old_line: Option<usize>,
+    /// Número de línea (1-based) en la versión nueva, si existe.
+    pub new_line: Option<usize>,
+}
+
+impl DiffLine {
+    /// Separador entre bloques o cabecera de archivo (sin números de línea).
+    pub fn separator(text: impl Into<String>) -> Self {
+        Self {
+            tag: similar::ChangeTag::Equal,
+            text: text.into(),
+            old_line: None,
+            new_line: None,
+        }
+    }
+
+    pub fn is_separator(&self) -> bool {
+        self.old_line.is_none() && self.new_line.is_none()
+    }
+}
+
+/// Estado de una tarea de la lista del agente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl PlanStatus {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "in_progress" | "inProgress" => Self::InProgress,
+            "completed" => Self::Completed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Tarea de la lista del agente.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanItem {
+    pub content: String,
+    pub status: PlanStatus,
+}
+
+/// Frase corta con lo que hace una llamada a herramienta («Leyendo src/main.rs»).
+pub fn describe_call(call: &ToolCall) -> String {
+    let arg = |name: &str| {
+        call.arguments
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.lines().next().unwrap_or("").chars().take(80).collect::<String>())
+            .filter(|s| !s.trim().is_empty())
+    };
+    match call.name.as_str() {
+        "list_files" => match arg("pattern") {
+            Some(pattern) => format!("Buscando archivos {pattern}"),
+            None => format!("Listando {}", arg("path").unwrap_or_else(|| ".".into())),
+        },
+        "search_files" => format!("Buscando «{}»", arg("query").unwrap_or_default()),
+        "read_file" => match call.arguments.get("paths").and_then(|p| p.as_array()) {
+            Some(paths) if paths.len() > 1 => format!("Leyendo {} archivos", paths.len()),
+            Some(paths) if paths.len() == 1 => {
+                format!("Leyendo {}", paths[0].as_str().unwrap_or("?"))
+            }
+            _ => format!("Leyendo {}", arg("path").unwrap_or_else(|| "?".into())),
+        },
+        "edit_file" | "write_file" | "propose_edit" => {
+            format!("Editando {}", arg("path").unwrap_or_else(|| "?".into()))
+        }
+        "run_command" => format!("Ejecutando {}", arg("command").unwrap_or_default()),
+        "update_todos" => "Actualizando la lista de tareas".into(),
+        "generate_image" => "Generando una imagen".into(),
+        "render_native_chart" => "Creando un gráfico".into(),
+        other => format!("Usando {other}"),
+    }
+}
+
+/// Cuánto pregunta el Modo Código antes de cambiar archivos o ejecutar comandos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionMode {
+    /// Pide aprobación para cada edición y cada comando.
+    #[default]
+    Ask,
+    /// Aplica ediciones y comandos seguros; pregunta sólo por lo importante.
+    Auto,
+    /// No pregunta nada.
+    Full,
+}
+
+impl PermissionMode {
+    pub const ALL: [PermissionMode; 3] = [Self::Ask, Self::Auto, Self::Full];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "auto" => Self::Auto,
+            "full" => Self::Full,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Preguntar",
+            Self::Auto => "Supervisado",
+            Self::Full => "Libre",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Ask => "Pide permiso para cada cambio y cada comando",
+            Self::Auto => "Edita y ejecuta lo seguro; pregunta por lo importante",
+            Self::Full => "No pregunta nada. Úsalo sólo en proyectos de confianza",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -361,10 +571,24 @@ pub enum ApprovalKind {
         path: String,
         reason: String,
         diff: Vec<DiffLine>,
+        /// Llamada a herramienta que originó la edición (si la hay).
+        call_id: Option<String>,
     },
     Command {
         command: String,
+        /// Llamada a herramienta que originó el comando (si la hay).
+        call_id: Option<String>,
     },
+}
+
+impl ApprovalKind {
+    pub fn call_id(&self) -> Option<&str> {
+        match self {
+            ApprovalKind::Edit { call_id, .. } | ApprovalKind::Command { call_id, .. } => {
+                call_id.as_deref()
+            }
+        }
+    }
 }
 
 /// Solicitud de aprobación explícita enviada desde Tokio a la UI.
@@ -398,20 +622,37 @@ impl ApprovalRequest {
 pub enum AgentEvent {
     /// Fragmento de texto en streaming.
     Delta(String),
+    /// Sustituye todo el texto en streaming.
+    SetText(String),
+    /// Aviso de progreso del modelo (preámbulo); `None` lo retira.
+    Progress(Option<String>),
     /// La conversación cambió en SQLite: la UI debe recargarla.
     Reload,
     Approval(ApprovalRequest),
+    /// Edición aplicada sin pedir permiso (modos Auto y Libre): su diff.
+    EditApplied {
+        call_id: String,
+        diff: Vec<DiffLine>,
+    },
     CommandOutput {
         command: String,
         output: String,
     },
     Error(String),
+    /// La conversación se compactó (hay un resumen nuevo).
+    Compacted,
+    /// Qué está haciendo el agente ahora (`None` = nada en concreto).
+    Activity(Option<String>),
+    /// Lista de tareas del agente (update_todos o el plan de Codex).
+    Plan(Vec<PlanItem>),
     Finished,
 }
 
 /// Ejecutor de herramientas de un modo (Chat o Código).
 pub trait ToolExecutor: Send + Sync + 'static {
     fn system_prompt(&self) -> String;
+    /// Ajustes para ejecutar el turno con Codex (cuenta de ChatGPT).
+    fn codex_settings(&self) -> codex::CodexTurnSettings;
     fn tools(&self) -> Vec<ToolSpec>;
     fn execute(
         &self,
@@ -427,41 +668,127 @@ pub struct AgentConfig {
     pub provider: ProviderKind,
     pub api_key: String,
     pub model: String,
+    pub effort: Option<String>,
+    /// Ventana de contexto del modelo; con valor, se autocompacta al pasar del 75 %.
+    pub context_window: Option<usize>,
 }
 
-/// Reconstruye el historial normalizado de una conversación desde SQLite.
+/// Convierte un mensaje guardado (con sus adjuntos) al formato normalizado.
+pub(crate) fn message_to_chat(
+    message: crate::db::models::Message,
+    attachments: &[crate::db::models::Attachment],
+    supports_vision: bool,
+) -> ChatMessage {
+    let mut parts = Vec::new();
+    if !message.body.text.is_empty() {
+        parts.push(ContentPart::Text(message.body.text.clone()));
+    }
+    for attachment in attachments.iter().filter(|a| a.message_id == message.id) {
+        parts.push(crate::workspace::attachments::to_content_part(
+            attachment,
+            supports_vision,
+        ));
+    }
+    if parts.is_empty() && message.role == Role::User {
+        parts.push(ContentPart::Text(String::new()));
+    }
+    ChatMessage {
+        role: message.role,
+        parts,
+        tool_calls: message.body.tool_calls,
+        tool_call_id: message.body.tool_call_id,
+        tool_name: message.body.tool_name,
+    }
+}
+
+/// Reconstruye el historial normalizado de una conversación desde SQLite. Si la
+/// conversación está compactada, empieza por el resumen y sigue con los
+/// mensajes posteriores a él.
 pub fn build_history(
     db: &Db,
     conversation_id: &str,
     supports_vision: bool,
 ) -> Result<Vec<ChatMessage>, String> {
-    let messages = db.messages(conversation_id)?;
+    let mut messages = db.messages(conversation_id)?;
     let attachments = db.attachments_for_conversation(conversation_id)?;
-    Ok(messages
+    let summary = db.summary(conversation_id).and_then(|summary| {
+        let pos = messages
+            .iter()
+            .position(|m| m.id == summary.last_message_id)?;
+        messages.drain(..=pos);
+        Some(summary.summary)
+    });
+    let mut history: Vec<ChatMessage> = messages
         .into_iter()
-        .map(|message| {
-            let mut parts = Vec::new();
-            if !message.body.text.is_empty() {
-                parts.push(ContentPart::Text(message.body.text.clone()));
+        .map(|message| message_to_chat(message, &attachments, supports_vision))
+        .collect();
+    if let Some(summary) = summary {
+        let text = format!("{}\n\n{summary}", context::SUMMARY_HEADER);
+        // El historial debe empezar por el usuario: el resumen se une al primer
+        // mensaje si es suyo o va delante como mensaje propio.
+        match history.first_mut() {
+            Some(first) if first.role == Role::User => {
+                first.parts.insert(0, ContentPart::Text(text));
             }
-            for attachment in attachments.iter().filter(|a| a.message_id == message.id) {
-                parts.push(crate::workspace::attachments::to_content_part(
-                    attachment,
-                    supports_vision,
-                ));
-            }
-            if parts.is_empty() && message.role == Role::User {
-                parts.push(ContentPart::Text(String::new()));
-            }
-            ChatMessage {
-                role: message.role,
-                parts,
-                tool_calls: message.body.tool_calls,
-                tool_call_id: message.body.tool_call_id,
-                tool_name: message.body.tool_name,
-            }
-        })
-        .collect())
+            _ => history.insert(
+                0,
+                ChatMessage {
+                    role: Role::User,
+                    parts: vec![ContentPart::Text(format!(
+                        "{text}\n\nContinúa con la tarea a partir de aquí."
+                    ))],
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                },
+            ),
+        }
+    }
+    Ok(history)
+}
+
+/// Compacta la conversación antes de enviarla si supera el 75 % de la ventana.
+async fn maybe_compact(
+    config: &AgentConfig,
+    system: &str,
+    tools: &[ToolSpec],
+    events: &async_channel::Sender<AgentEvent>,
+) {
+    let Some(window) = config.context_window else {
+        return;
+    };
+    let usage = context::measure(&config.db, &config.conversation_id, system, tools, window);
+    if !usage.needs_compaction() {
+        return;
+    }
+    let _ = events
+        .send(AgentEvent::Progress(Some("Compactando el contexto…".into())))
+        .await;
+    let result = context::compact(
+        &config.db,
+        &config.conversation_id,
+        config.provider,
+        &config.api_key,
+        &config.model,
+        window,
+        false,
+    )
+    .await;
+    let _ = events.send(AgentEvent::Progress(None)).await;
+    match result {
+        Ok(true) => {
+            let _ = events.send(AgentEvent::Compacted).await;
+            let _ = events.send(AgentEvent::Reload).await;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            let _ = events
+                .send(AgentEvent::Error(format!(
+                    "No se pudo compactar el contexto: {error}"
+                )))
+                .await;
+        }
+    }
 }
 
 /// Ejecuta un turno completo: streaming, persistencia, herramientas y re-envío.
@@ -472,6 +799,14 @@ pub async fn run_agent(
 ) {
     use crate::db::models::MessageBody;
 
+    // La cuenta de ChatGPT se ejecuta a través del agente oficial de Codex.
+    if config.provider == ProviderKind::ChatGpt {
+        let instructions = executor.codex_settings().instructions.unwrap_or_default();
+        maybe_compact(&config, &instructions, &[], &events).await;
+        codex::run_turn(config, executor, events).await;
+        return;
+    }
+
     let provider = create_provider(config.provider, &config.api_key);
     provider.prepare().await;
     let capabilities = provider.capabilities(&config.model);
@@ -481,7 +816,9 @@ pub async fn run_agent(
         Vec::new()
     };
 
+    let system = executor.system_prompt();
     for _ in 0..MAX_AGENT_STEPS {
+        maybe_compact(&config, &system, &tools, &events).await;
         let history = match build_history(
             &config.db,
             &config.conversation_id,
@@ -495,11 +832,15 @@ pub async fn run_agent(
         };
         let request = ChatRequest {
             model: config.model.clone(),
-            system: Some(executor.system_prompt()),
+            system: Some(system.clone()),
             messages: history,
             tools: tools.clone(),
+            effort: config.effort.clone(),
         };
 
+        let _ = events
+            .send(AgentEvent::Activity(Some("Pensando…".into())))
+            .await;
         let mut stream = provider.chat_stream(request);
         let mut text = String::new();
         let mut calls = Vec::new();
@@ -507,6 +848,11 @@ pub async fn run_agent(
         while let Some(event) = stream.next().await {
             match event {
                 StreamEvent::TextDelta(delta) => {
+                    if text.is_empty() {
+                        let _ = events
+                            .send(AgentEvent::Activity(Some("Escribiendo…".into())))
+                            .await;
+                    }
                     text.push_str(&delta);
                     let _ = events.send(AgentEvent::Delta(delta)).await;
                 }
@@ -545,6 +891,9 @@ pub async fn run_agent(
         };
 
         for call in calls {
+            let _ = events
+                .send(AgentEvent::Activity(Some(describe_call(&call))))
+                .await;
             let result = executor
                 .execute(call.clone(), assistant_id.clone(), events.clone())
                 .await;

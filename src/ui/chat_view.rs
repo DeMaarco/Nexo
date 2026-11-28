@@ -2,35 +2,53 @@
 //! tarjetas de artefactos (imágenes y gráficos nativos). El Modo Código reutiliza
 //! este panel de conversación con sus propias herramientas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, ObjectFit, PathPromptOptions, ScrollHandle,
-    SharedString, Task, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, Focusable, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, PathPromptOptions, Rgba, ScrollHandle, SharedString, Task, Window,
+    div, img, prelude::*, px, relative,
 };
 
 use crate::AppPaths;
 use crate::db::Db;
 use crate::db::models::{
-    Artifact, ArtifactKind, Attachment, AttachmentKind, Conversation, ConversationMode, Message,
-    MessageBody, Role,
+    Artifact, ArtifactKind, Attachment, AttachmentKind, ChatWorkspace, Conversation,
+    ConversationMode, ConversationSummary, Message, MessageBody, ProviderKind, Role,
 };
-use crate::providers::{AgentConfig, AgentEvent, ApprovalRequest, ToolExecutor, run_agent};
+use crate::providers::context::{self, ContextUsage};
+use crate::providers::{
+    AgentConfig, AgentEvent, ApprovalKind, ApprovalRequest, DiffLine, PermissionMode, PlanItem,
+    PlanStatus, ToolExecutor, run_agent,
+};
 use crate::tools::chat_artifacts::{ChartSpec, ChatToolExecutor, export_chart};
 use crate::ui::app_shell::{
-    ModelSelection, TextInput, TextSubmitted, button, section_title, styled_button, theme,
+    ModelCatalog, ModelSelection, ModelUse, PermissionPicked, PermissionPicker, TextInput, TextSubmitted, icon,
+    icon_button, icon_glyph, panel_header, popup_layer, theme, tooltip,
 };
 use crate::ui::chart_canvas::render_chart;
+use crate::ui::code_widgets::{
+    ToolCard, ToolStatus, classify_result, enter, render_tool_card, shimmer, spinner,
+};
+use crate::ui::markdown::render_markdown;
+use crate::ui::usage::{AccountUsage, UsageButton, progress_ring};
 use crate::workspace::attachments::{self, PreparedAttachment};
 
 const DEFAULT_TITLE: &str = "Nueva conversación";
+const GENERAL_WORKSPACE: &str = "General";
+const SIDEBAR_MIN: f32 = 160.;
+const SIDEBAR_MAX: f32 = 420.;
+const PERMISSIONS_KEY: &str = "code.permissions";
 
 /// Eventos que el panel reenvía a su contenedor (usados por el Modo Código).
 pub enum ChatViewEvent {
     Approval(ApprovalRequest),
     CommandOutput { command: String, output: String },
+    /// El agente terminó el turno.
+    Finished,
 }
 
 pub struct ChatView {
@@ -46,32 +64,129 @@ pub struct ChatView {
     input: Entity<TextInput>,
     pending_attachments: Vec<PreparedAttachment>,
     running_conversation: Option<String>,
+    running_model: Option<(ProviderKind, String)>,
     pending_text: String,
+    /// Aviso de progreso del modelo mientras trabaja.
+    pending_progress: Option<String>,
     error: Option<String>,
     notice: Option<String>,
     scroll: ScrollHandle,
+    /// Modo Chat: espacios de trabajo y el activo (`None` = General).
+    chat_workspaces: Vec<ChatWorkspace>,
+    chat_workspace: Option<String>,
+    workspace_menu_open: bool,
+    creating_workspace: bool,
+    /// Espacio que se está renombrando y espacio pendiente de borrar (con sus chats).
+    renaming_workspace: Option<String>,
+    confirm_delete_workspace: Option<(String, usize)>,
+    workspace_input: Entity<TextInput>,
+    /// Ancho del panel lateral y arrastre en curso (x inicial, ancho inicial).
+    sidebar_width: f32,
+    resize_drag: Option<(f32, f32)>,
+    /// Conversación pendiente de confirmar su borrado.
+    confirm_delete: Option<String>,
+    /// Conversación con el menú «Mover a…» abierto (Modo Chat).
+    move_menu: Option<String>,
+    /// Modo de permisos (sólo Modo Código).
+    permissions: Option<Entity<PermissionPicker>>,
+    /// Uso de la cuenta de ChatGPT.
+    usage: Entity<UsageButton>,
+    /// Qué hace el agente ahora y desde cuándo trabaja.
+    activity: Option<String>,
+    run_started: Option<Instant>,
+    _ticker: Option<Task<()>>,
+    /// Lista de tareas del agente en la conversación abierta.
+    plan: Vec<PlanItem>,
+    plan_open: bool,
+    /// Uso estimado de la ventana de contexto (sólo Modo Código).
+    context_usage: Option<ContextUsage>,
+    context_open: bool,
+    context_closed_at: Option<Instant>,
+    compacting: bool,
+    /// Resumen de la conversación abierta, si está compactada.
+    summary: Option<ConversationSummary>,
+    summary_expanded: bool,
+    /// Diffs de las ediciones propuestas, por id de llamada (sólo en memoria).
+    edit_diffs: HashMap<String, Vec<DiffLine>>,
+    /// Llamada que espera la aprobación del usuario.
+    awaiting_call: Option<String>,
+    /// Tarjetas de herramientas desplegadas.
+    expanded_tools: HashSet<String>,
     _agent_task: Option<Task<()>>,
 }
 
 impl EventEmitter<ChatViewEvent> for ChatView {}
 
 impl ChatView {
-    pub fn new(
-        selection: Entity<ModelSelection>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::with_mode(ConversationMode::Chat, selection, cx)
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_mode(ConversationMode::Chat, cx)
     }
 
-    pub fn with_mode(
-        mode: ConversationMode,
-        selection: Entity<ModelSelection>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let input = cx.new(|cx| TextInput::new(cx, "Escribe un mensaje y pulsa Enter…"));
+    pub fn with_mode(mode: ConversationMode, cx: &mut Context<Self>) -> Self {
+        // Cada sección tiene su propio modelo y esfuerzo, filtrados para su uso.
+        let selection = cx.new(|cx| match mode {
+            ConversationMode::Chat => ModelSelection::new("chat", ModelUse::Chat, true, cx),
+            ConversationMode::Code => ModelSelection::new("code", ModelUse::Code, true, cx),
+        });
+        cx.observe(&selection, |this: &mut Self, _, cx| {
+            this.refresh_context(cx);
+            cx.notify()
+        })
+        .detach();
+        let input = cx.new(|cx| TextInput::new(cx, "Mensaje").chromeless());
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&input, |this, _, _: &TextSubmitted, cx| this.send(cx))
             .detach();
+        let workspace_input = cx.new(|cx| TextInput::new(cx, "Nombre del espacio"));
+        cx.subscribe(&workspace_input, |this, _, _: &TextSubmitted, cx| {
+            this.submit_workspace_name(cx)
+        })
+        .detach();
+        let db = cx.global::<Db>().clone();
+        let default_width = if mode == ConversationMode::Code {
+            190.
+        } else {
+            220.
+        };
+        let sidebar_width = db
+            .setting(&Self::width_key(mode))
+            .and_then(|w| w.parse::<f32>().ok())
+            .unwrap_or(default_width)
+            .clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let (chat_workspaces, chat_workspace) = if mode == ConversationMode::Chat {
+            let workspaces = db.chat_workspaces().unwrap_or_default();
+            let active = db
+                .setting("chat.workspace")
+                .filter(|id| workspaces.iter().any(|w| &w.id == id));
+            (workspaces, active)
+        } else {
+            (Vec::new(), None)
+        };
+        let permissions = (mode == ConversationMode::Code).then(|| {
+            let saved = db
+                .setting(PERMISSIONS_KEY)
+                .map(|v| PermissionMode::parse(&v))
+                .unwrap_or_default();
+            let picker = cx.new(|_| PermissionPicker::new(saved));
+            cx.subscribe(&picker, |_, _, event: &PermissionPicked, cx| {
+                let _ = cx
+                    .global::<Db>()
+                    .set_setting(PERMISSIONS_KEY, event.0.as_str());
+                cx.notify();
+            })
+            .detach();
+            picker
+        });
+        let usage = cx.new(|cx| {
+            UsageButton::new(
+                if mode == ConversationMode::Code {
+                    "usage-code"
+                } else {
+                    "usage-chat"
+                },
+                cx,
+            )
+        });
         let mut view = Self {
             mode,
             workspace: None,
@@ -85,10 +200,39 @@ impl ChatView {
             input,
             pending_attachments: Vec::new(),
             running_conversation: None,
+            running_model: None,
             pending_text: String::new(),
+            pending_progress: None,
             error: None,
             notice: None,
             scroll: ScrollHandle::new(),
+            chat_workspaces,
+            chat_workspace,
+            workspace_menu_open: false,
+            creating_workspace: false,
+            renaming_workspace: None,
+            confirm_delete_workspace: None,
+            workspace_input,
+            sidebar_width,
+            resize_drag: None,
+            confirm_delete: None,
+            move_menu: None,
+            permissions,
+            usage,
+            activity: None,
+            run_started: None,
+            _ticker: None,
+            plan: Vec::new(),
+            plan_open: true,
+            context_usage: None,
+            context_open: false,
+            context_closed_at: None,
+            compacting: false,
+            summary: None,
+            summary_expanded: false,
+            edit_diffs: HashMap::new(),
+            awaiting_call: None,
+            expanded_tools: HashSet::new(),
             _agent_task: None,
         };
         view.reload_conversations(cx);
@@ -100,16 +244,261 @@ impl ChatView {
         self.workspace = workspace;
         self.current = None;
         self.messages.clear();
+        self.summary = None;
         self.pending_attachments.clear();
         self.error = None;
         self.reload_conversations(cx);
+        self.refresh_context(cx);
         cx.notify();
     }
 
     fn workspace_key(&self) -> Option<String> {
-        self.workspace
+        match self.mode {
+            ConversationMode::Chat => self.chat_workspace.clone(),
+            ConversationMode::Code => self
+                .workspace
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn width_key(mode: ConversationMode) -> String {
+        format!("sidebar_width.{}", mode.as_str())
+    }
+
+    // ------------------------------------------------------------- espacios (Modo Chat)
+
+    fn workspace_name(&self) -> String {
+        self.chat_workspace
             .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
+            .and_then(|id| self.chat_workspaces.iter().find(|w| &w.id == id))
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| GENERAL_WORKSPACE.to_string())
+    }
+
+    /// Cierra la edición en curso del menú de espacios (crear, renombrar o borrar).
+    fn reset_workspace_edit(&mut self) {
+        self.creating_workspace = false;
+        self.renaming_workspace = None;
+        self.confirm_delete_workspace = None;
+    }
+
+    fn select_workspace(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.workspace_menu_open = false;
+        self.reset_workspace_edit();
+        if id != self.chat_workspace {
+            self.chat_workspace = id;
+            let _ = cx.global::<Db>().set_setting(
+                "chat.workspace",
+                self.chat_workspace.as_deref().unwrap_or(""),
+            );
+            self.current = None;
+            self.messages.clear();
+            self.confirm_delete = None;
+            self.move_menu = None;
+            self.error = None;
+            self.notice = None;
+            self.reload_conversations(cx);
+        }
+        cx.notify();
+    }
+
+    fn start_creating_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_workspace_edit();
+        self.creating_workspace = true;
+        self.workspace_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.workspace_input.focus_handle(cx).focus(window);
+        cx.notify();
+    }
+
+    fn start_renaming_workspace(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .chat_workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.name.clone())
+            .unwrap_or_default();
+        self.reset_workspace_edit();
+        self.renaming_workspace = Some(id);
+        self.workspace_input
+            .update(cx, |input, cx| input.set_text(name, cx));
+        self.workspace_input.focus_handle(cx).focus(window);
+        cx.notify();
+    }
+
+    fn submit_workspace_name(&mut self, cx: &mut Context<Self>) {
+        if self.renaming_workspace.is_some() {
+            self.rename_workspace(cx);
+        } else if self.creating_workspace {
+            self.create_workspace(cx);
+        }
+    }
+
+    fn rename_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.renaming_workspace.clone() else {
+            return;
+        };
+        let name = self.workspace_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match cx.global::<Db>().rename_chat_workspace(&id, &name) {
+            Ok(()) => {
+                if let Some(workspace) = self.chat_workspaces.iter_mut().find(|w| w.id == id) {
+                    workspace.name = name;
+                }
+                self.renaming_workspace = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn ask_delete_workspace(&mut self, id: String, cx: &mut Context<Self>) {
+        let chats = cx.global::<Db>().chat_workspace_size(&id);
+        self.reset_workspace_edit();
+        self.confirm_delete_workspace = Some((id, chats));
+        cx.notify();
+    }
+
+    fn delete_workspace(&mut self, id: String, cx: &mut Context<Self>) {
+        self.confirm_delete_workspace = None;
+        if let Err(e) = cx.global::<Db>().delete_chat_workspace(&id) {
+            self.error = Some(e);
+            cx.notify();
+            return;
+        }
+        self.chat_workspaces.retain(|w| w.id != id);
+        if self.chat_workspace.as_deref() == Some(id.as_str()) {
+            // Estaba abierto: vuelve a General, donde ahora están sus chats.
+            self.select_workspace(None, cx);
+            self.workspace_menu_open = true;
+        } else {
+            self.reload_conversations(cx);
+        }
+        cx.notify();
+    }
+
+    fn create_workspace(&mut self, cx: &mut Context<Self>) {
+        let name = self.workspace_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match cx.global::<Db>().create_chat_workspace(&name) {
+            Ok(workspace) => {
+                let id = workspace.id.clone();
+                self.chat_workspaces.push(workspace);
+                self.select_workspace(Some(id), cx);
+            }
+            Err(e) => self.error = Some(e),
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------- mover chats
+
+    /// Destinos posibles para un chat: General y cada espacio, salvo el actual.
+    fn move_targets(&self) -> Vec<(Option<String>, String)> {
+        let mut targets = Vec::new();
+        if self.chat_workspace.is_some() {
+            targets.push((None, GENERAL_WORKSPACE.to_string()));
+        }
+        for workspace in &self.chat_workspaces {
+            if self.chat_workspace.as_deref() != Some(workspace.id.as_str()) {
+                targets.push((Some(workspace.id.clone()), workspace.name.clone()));
+            }
+        }
+        targets
+    }
+
+    fn move_conversation(&mut self, id: String, target: Option<String>, cx: &mut Context<Self>) {
+        self.move_menu = None;
+        if let Err(e) = cx.global::<Db>().move_conversation(&id, target.as_deref()) {
+            self.error = Some(e);
+            cx.notify();
+            return;
+        }
+        if self.current.as_deref() == Some(id.as_str()) {
+            // El chat abierto se va con su espacio: se sigue mostrando allí.
+            self.chat_workspace = target;
+            let _ = cx.global::<Db>().set_setting(
+                "chat.workspace",
+                self.chat_workspace.as_deref().unwrap_or(""),
+            );
+        }
+        self.reload_conversations(cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------- borrar chats
+
+    fn delete_conversation(&mut self, id: String, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        if self.running_conversation.as_deref() == Some(id.as_str()) {
+            self.error = Some("Espera a que termine la respuesta para borrar este chat".into());
+            cx.notify();
+            return;
+        }
+        match cx.global::<Db>().delete_conversation(&id) {
+            Ok(files) => {
+                // Sólo borra las copias que Nexo guardó en su carpeta de adjuntos.
+                let dir = cx.global::<AppPaths>().attachments.clone();
+                for file in files {
+                    let path = PathBuf::from(file);
+                    if path.starts_with(&dir) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                if self.current.as_deref() == Some(id.as_str()) {
+                    self.current = None;
+                    self.messages.clear();
+                    self.pending_attachments.clear();
+                }
+                self.reload_conversations(cx);
+            }
+            Err(e) => self.error = Some(e),
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------- ancho del panel
+
+    fn start_resize(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.resize_drag = Some((f32::from(event.position.x), self.sidebar_width));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn drag_resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((start_x, start_width)) = self.resize_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_resize(cx);
+            return;
+        }
+        let width =
+            (start_width + f32::from(event.position.x) - start_x).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        if (width - self.sidebar_width).abs() >= 0.5 {
+            self.sidebar_width = width;
+            cx.notify();
+        }
+    }
+
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resize_drag.take().is_some() {
+            let _ = cx.global::<Db>().set_setting(
+                &Self::width_key(self.mode),
+                &format!("{:.0}", self.sidebar_width),
+            );
+            cx.notify();
+        }
     }
 
     fn reload_conversations(&mut self, cx: &mut Context<Self>) {
@@ -130,10 +519,24 @@ impl ChatView {
         self.charts.clear();
         let Some(id) = self.current.clone() else {
             self.messages.clear();
+            self.summary = None;
+            self.plan.clear();
+            self.refresh_context(cx);
             return;
         };
         let db = cx.global::<Db>().clone();
         self.messages = db.messages(&id).unwrap_or_default();
+        self.summary = db.summary(&id);
+        // La lista de tareas del harness se reconstruye desde su última llamada;
+        // la de Codex sólo vive mientras dura la sesión.
+        match plan_from_history(&self.messages) {
+            Some(plan) => self.plan = plan,
+            None if self.running_conversation.as_deref() != Some(id.as_str()) => {
+                self.plan.clear()
+            }
+            None => {}
+        }
+        self.refresh_context(cx);
         for attachment in db.attachments_for_conversation(&id).unwrap_or_default() {
             self.attachments
                 .entry(attachment.message_id.clone())
@@ -168,13 +571,29 @@ impl ChatView {
     fn new_conversation(&mut self, cx: &mut Context<Self>) {
         self.current = None;
         self.messages.clear();
+        self.summary = None;
+        self.refresh_context(cx);
         self.error = None;
         self.notice = None;
         cx.notify();
     }
 
+    /// Revalida el modelo elegido (p. ej. tras cambiar Ajustes).
+    pub fn refresh_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection
+            .update(cx, |selection, cx| selection.refresh(cx));
+    }
+
     fn is_running(&self) -> bool {
         self.running_conversation.is_some()
+    }
+
+    /// El usuario respondió a la solicitud de aprobación en curso.
+    pub fn approval_resolved(&mut self, cx: &mut Context<Self>) {
+        self.activity = Some("Continuando…".into());
+        if self.awaiting_call.take().is_some() {
+            cx.notify();
+        }
     }
 
     // ------------------------------------------------------------- adjuntos
@@ -216,6 +635,108 @@ impl ChatView {
         cx.notify();
     }
 
+    // ------------------------------------------------------------- contexto
+
+    /// Ventana de contexto del modelo elegido (sólo Modo Código).
+    fn context_window(&self, cx: &App) -> Option<usize> {
+        if self.mode != ConversationMode::Code {
+            return None;
+        }
+        let selection = self.selection.read(cx);
+        let provider = selection.provider?;
+        let catalog = ModelCatalog::global(cx).read(cx);
+        let info = catalog.models(provider).iter().find(|m| m.id == selection.model);
+        Some(context::context_window(provider, &selection.model, info))
+    }
+
+    /// Recalcula el uso de contexto del siguiente envío.
+    fn refresh_context(&mut self, cx: &mut Context<Self>) {
+        self.context_usage = None;
+        let Some(window) = self.context_window(cx) else {
+            return;
+        };
+        let Ok(executor) = self.make_executor(cx) else {
+            return;
+        };
+        // Con la cuenta de ChatGPT, Codex pone sus propias herramientas.
+        let (system, tools) = if self.selection.read(cx).provider == Some(ProviderKind::ChatGpt) {
+            (
+                executor.codex_settings().instructions.unwrap_or_default(),
+                Vec::new(),
+            )
+        } else {
+            (executor.system_prompt(), executor.tools())
+        };
+        let db = cx.global::<Db>().clone();
+        self.context_usage = Some(match &self.current {
+            Some(id) => context::measure(&db, id, &system, &tools, window),
+            None => ContextUsage {
+                system: context::estimate_text(&system) + context::estimate_tools(&tools),
+                window,
+                ..Default::default()
+            },
+        });
+    }
+
+    fn toggle_context(&mut self, cx: &mut Context<Self>) {
+        let just_closed = self
+            .context_closed_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+        if self.context_open {
+            self.context_open = false;
+        } else if !just_closed {
+            self.refresh_context(cx);
+            self.context_open = true;
+        }
+        cx.notify();
+    }
+
+    /// Compacta la conversación abierta sin esperar al 75 %.
+    fn compact_now(&mut self, cx: &mut Context<Self>) {
+        if self.compacting || self.is_running() {
+            return;
+        }
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        let Some(window) = self.context_window(cx) else {
+            return;
+        };
+        let (provider, api_key, model) = match self.selection.read(cx).resolve(cx) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let db = cx.global::<Db>().clone();
+        self.compacting = true;
+        self.context_open = false;
+        let task = crate::tokio_handle(cx).spawn(async move {
+            context::compact(&db, &id, provider, &api_key, &model, window, true).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |this, cx| {
+                this.compacting = false;
+                match result {
+                    Ok(true) => {
+                        this.notice =
+                            Some("Contexto compactado: la parte antigua se ha resumido".into())
+                    }
+                    Ok(false) => this.notice = Some("Todavía no hay nada que compactar".into()),
+                    Err(e) => this.error = Some(format!("No se pudo compactar: {e}")),
+                }
+                this.reload_messages(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     // ------------------------------------------------------------- envío
 
     fn make_executor(&self, cx: &mut Context<Self>) -> Result<Arc<dyn ToolExecutor>, String> {
@@ -234,7 +755,12 @@ impl ChatView {
             })),
             ConversationMode::Code => {
                 let root = self.workspace.clone().ok_or("Abre una carpeta primero")?;
-                crate::tools::code_harness::CodeToolExecutor::new(&root)
+                let permissions = self
+                    .permissions
+                    .as_ref()
+                    .map(|p| p.read(cx).mode)
+                    .unwrap_or_default();
+                crate::tools::code_harness::CodeToolExecutor::new(&root, permissions)
             }
         }
     }
@@ -330,18 +856,25 @@ impl ChatView {
         self.current = Some(conversation_id.clone());
         self.running_conversation = Some(conversation_id.clone());
         self.pending_text.clear();
+        self.pending_progress = None;
         self.error = None;
         self.notice = None;
         self.reload_conversations(cx);
         self.reload_messages(cx);
 
         let (tx, rx) = async_channel::unbounded();
+        self.running_model = Some((provider, model.clone()));
+        self.activity = Some("Pensando…".into());
+        self.run_started = Some(Instant::now());
+        self.start_ticker(cx);
         let config = AgentConfig {
             db,
             conversation_id,
             provider,
             api_key,
             model,
+            effort: self.selection.read(cx).effort.clone(),
+            context_window: self.context_window(cx),
         };
         crate::tokio_handle(cx).spawn(run_agent(config, executor, tx));
         self._agent_task = Some(cx.spawn(async move |this, cx| {
@@ -366,23 +899,67 @@ impl ChatView {
                     self.scroll.scroll_to_bottom();
                 }
             }
+            AgentEvent::SetText(text) => self.pending_text = text,
+            AgentEvent::Progress(progress) => {
+                self.pending_progress = progress;
+                if showing_run {
+                    self.scroll.scroll_to_bottom();
+                }
+            }
             AgentEvent::Reload => {
                 self.pending_text.clear();
                 if showing_run {
                     self.reload_messages(cx);
                 }
             }
-            AgentEvent::Approval(request) => cx.emit(ChatViewEvent::Approval(request)),
+            AgentEvent::Approval(request) => {
+                self.activity = Some("Esperando tu aprobación".into());
+                self.awaiting_call = request.kind.call_id().map(str::to_string);
+                if let ApprovalKind::Edit {
+                    diff,
+                    call_id: Some(call_id),
+                    ..
+                } = &request.kind
+                {
+                    self.edit_diffs.insert(call_id.clone(), diff.clone());
+                }
+                cx.emit(ChatViewEvent::Approval(request))
+            }
+            AgentEvent::Activity(activity) => self.activity = activity,
+            AgentEvent::Plan(items) => {
+                if showing_run {
+                    self.plan = items;
+                    self.plan_open = true;
+                }
+            }
+            AgentEvent::Compacted => {
+                self.notice = Some("Contexto compactado: la parte antigua se ha resumido".into());
+            }
+            AgentEvent::EditApplied { call_id, diff } => {
+                self.edit_diffs.insert(call_id, diff);
+            }
             AgentEvent::CommandOutput { command, output } => {
                 cx.emit(ChatViewEvent::CommandOutput { command, output })
             }
             AgentEvent::Error(error) => self.error = Some(error),
             AgentEvent::Finished => {
                 self.running_conversation = None;
+                self.activity = None;
+                self.run_started = None;
+                self._ticker = None;
+                self.awaiting_call = None;
                 self.pending_text.clear();
+                self.pending_progress = None;
                 self.reload_conversations(cx);
                 if showing_run {
                     self.reload_messages(cx);
+                }
+                cx.emit(ChatViewEvent::Finished);
+                // El turno pudo gastar cuota del plan de ChatGPT.
+                if self.running_model.as_ref().map(|(p, _)| *p) == Some(ProviderKind::ChatGpt)
+                    || self.selection.read(cx).provider == Some(ProviderKind::ChatGpt)
+                {
+                    AccountUsage::refresh_global(cx);
                 }
             }
         }
@@ -391,147 +968,1292 @@ impl ChatView {
 
     // ------------------------------------------------------------- render
 
-    fn render_conversation_list(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let width = if self.mode == ConversationMode::Code {
-            180.
-        } else {
-            220.
-        };
+    /// Fila del menú de espacios de trabajo.
+    fn workspace_row(
+        &self,
+        id: Option<String>,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = id == self.chat_workspace;
+        let key = id.clone().unwrap_or_else(|| "general".to_string());
+        if id.is_some() && self.renaming_workspace == id {
+            return self
+                .workspace_input_row(&format!("rename-{key}"), "Guardar", cx)
+                .into_any_element();
+        }
+        if let Some((pending, chats)) = &self.confirm_delete_workspace
+            && id.as_deref() == Some(pending.as_str())
+        {
+            let delete_id = pending.clone();
+            let detail = match chats {
+                0 => "Está vacío".to_string(),
+                1 => "Su chat pasará a General".to_string(),
+                n => format!("Sus {n} chats pasarán a General"),
+            };
+            let small_button = |id: String, label: &'static str| {
+                div()
+                    .id(SharedString::from(id))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_SM))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .child(label)
+            };
+            return div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(7.))
+                .rounded(px(theme::RADIUS))
+                .bg(theme::tint(theme::danger(), 0.10))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .text_color(theme::danger())
+                        .child(format!("¿Borrar «{name}»?")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(theme::muted())
+                        .child(detail),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(4.))
+                        .child(
+                            small_button(format!("workspace-delete-no-{key}"), "Cancelar")
+                                .text_color(theme::muted())
+                                .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_delete_workspace = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            small_button(format!("workspace-delete-yes-{key}"), "Borrar")
+                                .text_color(theme::on_accent())
+                                .bg(theme::danger())
+                                .hover(|s| s.opacity(0.88))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_workspace(delete_id.clone(), cx)
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let actions = id.clone().map(|workspace_id| {
+            let rename_id = workspace_id.clone();
+            div()
+                .absolute()
+                .right(px(4.))
+                .top(px(3.))
+                .flex()
+                .gap(px(2.))
+                .invisible()
+                .group_hover("workspace-row", |s| s.visible())
+                .child(
+                    icon_button(
+                        SharedString::from(format!("workspace-rename-{key}")),
+                        icon::RENAME,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_renaming_workspace(rename_id.clone(), window, cx)
+                        }),
+                    )
+                    .size(px(22.))
+                    .tooltip(tooltip("Renombrar")),
+                )
+                .child(
+                    icon_button(
+                        SharedString::from(format!("workspace-delete-{key}")),
+                        icon::TRASH,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ask_delete_workspace(workspace_id.clone(), cx)
+                        }),
+                    )
+                    .size(px(22.))
+                    .hover(|s| s.bg(theme::tint(theme::danger(), 0.15)))
+                    .tooltip(tooltip("Borrar espacio")),
+                )
+        });
+        let has_actions = actions.is_some();
         div()
-            .w(px(width))
-            .h_full()
+            .id(SharedString::from(format!("workspace-{key}")))
+            .group("workspace-row")
+            .relative()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(theme::RADIUS))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(if selected {
+                theme::text()
+            } else {
+                theme::muted()
+            })
+            .hover(|s| s.bg(theme::surface()).text_color(theme::text()))
+            .child(icon_glyph(
+                if id.is_some() {
+                    icon::FOLDER
+                } else {
+                    icon::CHAT
+                },
+                13.,
+                theme::faint(),
+            ))
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .when(selected, |d| {
+                d.child(
+                    div()
+                        .when(has_actions, |d| {
+                            d.group_hover("workspace-row", |s| s.invisible())
+                        })
+                        .child(icon_glyph(icon::CHECK, 12., theme::accent())),
+                )
+            })
+            .children(actions)
+            .on_click(cx.listener(move |this, _, _, cx| this.select_workspace(id.clone(), cx)))
+            .into_any_element()
+    }
+
+    /// Campo para escribir el nombre de un espacio (al crearlo o renombrarlo).
+    fn workspace_input_row(
+        &self,
+        key: &str,
+        confirm: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .py(px(1.))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.workspace_input.clone()),
+            )
+            .child(
+                icon_button(
+                    SharedString::from(format!("workspace-{key}-ok")),
+                    icon::CHECK,
+                    cx.listener(|this, _, _, cx| this.submit_workspace_name(cx)),
+                )
+                .tooltip(tooltip(confirm)),
+            )
+            .child(
+                icon_button(
+                    SharedString::from(format!("workspace-{key}-cancel")),
+                    icon::CLOSE,
+                    cx.listener(|this, _, _, cx| {
+                        this.reset_workspace_edit();
+                        cx.notify();
+                    }),
+                )
+                .tooltip(tooltip("Cancelar")),
+            )
+    }
+
+    /// Selector y menú de espacios de trabajo (sólo Modo Chat).
+    fn render_workspaces(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let open = self.workspace_menu_open;
+        let mut section = div().flex_shrink_0().flex().flex_col().child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .h(px(36.))
+                .pl(px(4.))
+                .pr(px(6.))
+                .border_b_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .id("workspace-switcher")
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(28.))
+                        .px(px(6.))
+                        .rounded(px(theme::RADIUS))
+                        .cursor_pointer()
+                        .when(open, |d| d.bg(theme::raised()))
+                        .hover(|s| s.bg(theme::raised()))
+                        .child(icon_glyph(
+                            if self.chat_workspace.is_some() {
+                                icon::FOLDER
+                            } else {
+                                icon::CHAT
+                            },
+                            14.,
+                            theme::muted(),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text())
+                                .child(self.workspace_name()),
+                        )
+                        .child(icon_glyph(icon::CHEVRON_DOWN, 11., theme::faint()))
+                        .tooltip(tooltip("Espacios de trabajo"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.workspace_menu_open = !this.workspace_menu_open;
+                            this.reset_workspace_edit();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button(
+                        "new-conversation",
+                        icon::ADD,
+                        cx.listener(|this, _, _, cx| this.new_conversation(cx)),
+                    )
+                    .tooltip(tooltip("Nueva conversación")),
+                ),
+        );
+        if open {
+            let mut menu = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .p(px(4.))
+                .gap(px(1.))
+                .bg(theme::rail())
+                .border_b_1()
+                .border_color(theme::border())
+                .child(self.workspace_row(None, GENERAL_WORKSPACE.to_string(), cx));
+            for workspace in &self.chat_workspaces {
+                menu = menu.child(self.workspace_row(
+                    Some(workspace.id.clone()),
+                    workspace.name.clone(),
+                    cx,
+                ));
+            }
+            menu = if self.creating_workspace {
+                menu.child(self.workspace_input_row("create", "Crear", cx))
+            } else {
+                menu.child(
+                    div()
+                        .id("workspace-new")
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(px(theme::RADIUS))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .text_color(theme::muted())
+                        .hover(|s| s.bg(theme::surface()).text_color(theme::text()))
+                        .child(icon_glyph(icon::ADD, 13., theme::faint()))
+                        .child("Nuevo espacio")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_creating_workspace(window, cx)
+                        })),
+                )
+            };
+            section = section.child(menu);
+        }
+        section
+    }
+
+    fn render_conversation_row(
+        &self,
+        conversation: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = conversation.id.clone();
+        let selected = self.current.as_deref() == Some(id.as_str());
+        let row = div()
+            .id(SharedString::from(format!("conv-{id}")))
+            .group("conversation-row")
+            .relative()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(theme::RADIUS))
+            .text_size(px(13.));
+
+        if self.confirm_delete.as_deref() == Some(id.as_str()) {
+            let confirm_id = id.clone();
+            return row
+                .bg(theme::tint(theme::danger(), 0.10))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme::danger())
+                        .child("¿Borrar este chat?"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("conv-delete-yes-{id}")))
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme::RADIUS_SM))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(theme::on_accent())
+                        .bg(theme::danger())
+                        .hover(|s| s.opacity(0.88))
+                        .child("Borrar")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.delete_conversation(confirm_id.clone(), cx)
+                        })),
+                )
+                .child(
+                    icon_button(
+                        SharedString::from(format!("conv-delete-no-{id}")),
+                        icon::CLOSE,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.confirm_delete = None;
+                            cx.notify();
+                        }),
+                    )
+                    .size(px(20.))
+                    .tooltip(tooltip("Cancelar")),
+                )
+                .into_any_element();
+        }
+
+        let targets = if self.mode == ConversationMode::Chat {
+            self.move_targets()
+        } else {
+            Vec::new()
+        };
+        let menu_open = self.move_menu.as_deref() == Some(id.as_str());
+        let delete_id = id.clone();
+        let move_id = id.clone();
+        let hover_action = |key: &str, glyph: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(SharedString::from(format!("conv-{key}-{id}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.))
+                .rounded(px(theme::RADIUS))
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if danger {
+                        theme::tint(theme::danger(), 0.15)
+                    } else {
+                        theme::raised()
+                    })
+                })
+                .child(icon_glyph(glyph, 13., theme::muted()))
+                .tooltip(tooltip(label))
+        };
+        let row = row
+            .cursor_pointer()
+            .text_color(if selected || menu_open {
+                theme::text()
+            } else {
+                theme::muted()
+            })
+            .when(selected || menu_open, |d| d.bg(theme::raised()))
+            .hover(|s| s.bg(theme::surface()).text_color(theme::text()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(conversation.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(theme::faint())
+                    .group_hover("conversation-row", |s| s.invisible())
+                    .child(short_date(&conversation.created_at)),
+            )
+            .child(
+                // Acciones al pasar el ratón; el fondo tapa el final del título.
+                div()
+                    .absolute()
+                    .right(px(3.))
+                    .top(px(3.))
+                    .flex()
+                    .gap(px(2.))
+                    .pl(px(4.))
+                    .bg(theme::surface())
+                    .invisible()
+                    .group_hover("conversation-row", |s| s.visible())
+                    .when(!targets.is_empty(), |d| {
+                        d.child(hover_action("move", icon::MOVE, "Mover a…", false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.confirm_delete = None;
+                                this.move_menu = if this.move_menu.as_deref()
+                                    == Some(move_id.as_str())
+                                {
+                                    None
+                                } else {
+                                    Some(move_id.clone())
+                                };
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(
+                        hover_action("delete", icon::TRASH, "Borrar chat", true).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.move_menu = None;
+                                this.confirm_delete = Some(delete_id.clone());
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .on_click({
+                let id = id.clone();
+                cx.listener(move |this, _, _, cx| {
+                    this.confirm_delete = None;
+                    this.move_menu = None;
+                    this.open_conversation(id.clone(), cx)
+                })
+            });
+
+        if !menu_open || targets.is_empty() {
+            return row.into_any_element();
+        }
+        let items = targets.into_iter().enumerate().map(|(i, (target, name))| {
+            let move_id = id.clone();
+            div()
+                .id(SharedString::from(format!("conv-move-{id}-{i}")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(26.))
+                .px(px(6.))
+                .rounded(px(theme::RADIUS_SM))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(theme::muted())
+                .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                .child(icon_glyph(
+                    if target.is_some() { icon::FOLDER } else { icon::CHAT },
+                    13.,
+                    theme::faint(),
+                ))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.move_conversation(move_id.clone(), target.clone(), cx)
+                }))
+        });
+        div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
+            .child(row)
+            .child(
+                div()
+                    .mx(px(4.))
+                    .mt(px(2.))
+                    .mb(px(4.))
+                    .p(px(4.))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(theme::RADIUS))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::surface())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(20.))
+                            .px(px(6.))
+                            .text_size(px(11.))
+                            .text_color(theme::faint())
+                            .child(div().flex_1().child("Mover a"))
+                            .child(
+                                icon_button(
+                                    SharedString::from(format!("conv-move-close-{id}")),
+                                    icon::CLOSE,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.move_menu = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .size(px(18.)),
+                            ),
+                    )
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    fn render_conversation_list(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let header = if self.mode == ConversationMode::Chat {
+            self.render_workspaces(cx)
+        } else {
+            panel_header()
+                .child(icon_glyph(icon::CHAT, 14., theme::faint()))
+                .child(div().flex_1())
+                .child(
+                    icon_button(
+                        "new-conversation",
+                        icon::ADD,
+                        cx.listener(|this, _, _, cx| this.new_conversation(cx)),
+                    )
+                    .tooltip(tooltip("Nueva conversación")),
+                )
+        };
+        let rows: Vec<AnyElement> = self
+            .conversations
+            .iter()
+            .map(|c| self.render_conversation_row(c, cx))
+            .collect();
+        let resizing = self.resize_drag.is_some();
+        div()
+            .relative()
+            .w(px(self.sidebar_width))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme::panel())
             .border_r_1()
             .border_color(theme::border())
-            .bg(theme::panel())
-            .child(div().p_2().child(button(
-                "new-conversation",
-                "+ Nueva conversación",
-                cx.listener(|this, _, _, cx| this.new_conversation(cx)),
-            )))
+            .child(header)
             .child(
                 div()
                     .id("conversation-list")
                     .flex_1()
                     .overflow_y_scroll()
-                    .px_2()
+                    .p(px(4.))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .children(self.conversations.iter().map(|conversation| {
-                        let id = conversation.id.clone();
-                        let selected = self.current.as_deref() == Some(id.as_str());
-                        div()
-                            .id(SharedString::from(format!("conv-{id}")))
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_sm()
-                            .truncate()
-                            .cursor_pointer()
-                            .text_color(if selected {
-                                theme::text()
-                            } else {
-                                theme::muted()
-                            })
-                            .when(selected, |d| d.bg(theme::surface()))
-                            .hover(|s| s.bg(theme::surface()))
-                            .child(conversation.title.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_conversation(id.clone(), cx)
-                            }))
-                    })),
+                    .when(rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(10.))
+                                .text_size(px(12.))
+                                .text_color(theme::faint())
+                                .child("Sin conversaciones"),
+                        )
+                    })
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .id("sidebar-resize")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(-1.))
+                    .w(px(5.))
+                    .cursor_col_resize()
+                    .when(resizing, |d| d.bg(theme::tint(theme::accent(), 0.5)))
+                    .hover(|s| s.bg(theme::tint(theme::accent(), 0.35)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.start_resize(event, cx)
+                        }),
+                    ),
             )
     }
 
     fn render_attachment(&self, attachment: &Attachment) -> AnyElement {
         let name = attachments::display_name(&attachment.file_path);
         match attachment.kind {
-            AttachmentKind::Image => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    img(PathBuf::from(&attachment.file_path))
-                        .h(px(110.))
-                        .rounded_md()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .child(div().text_xs().text_color(theme::muted()).child(name))
+            AttachmentKind::Image => img(PathBuf::from(&attachment.file_path))
+                .h(px(120.))
+                .rounded(px(theme::RADIUS))
+                .object_fit(ObjectFit::Contain)
                 .into_any_element(),
             AttachmentKind::Document => div()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(theme::bg())
-                .text_xs()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .h(px(24.))
+                .rounded(px(theme::RADIUS))
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::panel())
+                .text_size(px(12.))
                 .text_color(theme::muted())
-                .child(format!("Documento: {name}"))
+                .child(icon_glyph(icon::DOCUMENT, 13., theme::faint()))
+                .child(name)
                 .into_any_element(),
         }
     }
 
     fn render_artifact(&self, artifact: &Artifact, cx: &mut Context<Self>) -> AnyElement {
         let card = div()
-            .p_3()
-            .rounded_lg()
+            .rounded(px(theme::RADIUS_LG))
             .border_1()
             .border_color(theme::border())
-            .bg(theme::bg())
+            .bg(theme::panel())
             .flex()
-            .flex_col()
-            .gap_2();
+            .flex_col();
+        let footer = |content: gpui::Div| {
+            content
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(32.))
+                .px(px(10.))
+                .border_t_1()
+                .border_color(theme::border())
+                .text_size(px(12.))
+                .text_color(theme::muted())
+        };
         match artifact.kind {
             ArtifactKind::Image => {
                 let path = artifact.file_path.clone().unwrap_or_default();
                 card.child(
-                    img(PathBuf::from(&path))
-                        .w(px(420.))
-                        .rounded_md()
-                        .object_fit(ObjectFit::Contain),
+                    div().p(px(10.)).child(
+                        img(PathBuf::from(&path))
+                            .w(px(460.))
+                            .rounded(px(theme::RADIUS))
+                            .object_fit(ObjectFit::Contain),
+                    ),
                 )
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::muted())
-                        .child(format!("{} — {}", artifact.title, path)),
+                    footer(div())
+                        .child(icon_glyph(icon::IMAGE, 13., theme::faint()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(artifact.title.clone()),
+                        ),
                 )
                 .into_any_element()
             }
             ArtifactKind::Chart => {
                 let Some(spec) = self.charts.get(&artifact.id) else {
-                    return card.child("Gráfico inválido").into_any_element();
+                    return card
+                        .p(px(10.))
+                        .text_color(theme::danger())
+                        .child("Gráfico ilegible")
+                        .into_any_element();
                 };
                 let title = artifact.title.clone();
                 let payload = artifact.payload_json.clone().unwrap_or_default();
-                card.child(render_chart(spec))
-                    .child(div().flex().child(button(
-                        SharedString::from(format!("export-{}", artifact.id)),
-                        "Exportar a artefactos",
-                        cx.listener(move |this, _, _, cx| {
-                            let dir = cx.global::<AppPaths>().artifacts.clone();
-                            match export_chart(&dir, &title, &payload) {
-                                Ok(path) => this.notice = Some(format!("Exportado: {path}")),
-                                Err(e) => this.error = Some(e),
-                            }
-                            cx.notify();
-                        }),
-                    )))
+                card.child(div().p(px(12.)).child(render_chart(spec)))
+                    .child(
+                        footer(div())
+                            .child(icon_glyph(icon::CHART, 13., theme::faint()))
+                            .child(div().flex_1())
+                            .child(
+                                icon_button(
+                                    SharedString::from(format!("export-{}", artifact.id)),
+                                    icon::EXPORT,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let dir = cx.global::<AppPaths>().artifacts.clone();
+                                        match export_chart(&dir, &title, &payload) {
+                                            Ok(path) => {
+                                                this.notice = Some(format!("Exportado en {path}"))
+                                            }
+                                            Err(e) => this.error = Some(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .tooltip(tooltip("Exportar a artefactos")),
+                            ),
+                    )
                     .into_any_element()
             }
             ArtifactKind::File => card
-                .child(div().text_sm().child(format!(
-                    "{} — {}",
-                    artifact.title,
-                    artifact.file_path.clone().unwrap_or_default()
-                )))
+                .p(px(10.))
+                .gap_1()
+                .child(div().child(artifact.title.clone()))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::faint())
+                        .child(artifact.file_path.clone().unwrap_or_default()),
+                )
                 .into_any_element(),
         }
     }
 
-    fn render_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
+    /// Respuesta del asistente: marca del proveedor, modelo y franja de color.
+    fn assistant_frame(
+        provider: Option<ProviderKind>,
+        model: Option<String>,
+        body: Vec<AnyElement>,
+    ) -> AnyElement {
+        let color = theme::provider_or_accent(provider);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.))
+                    .text_color(theme::faint())
+                    .child(div().size(px(6.)).rounded(px(1.5)).bg(color))
+                    .children(model),
+            )
+            .child(div().flex().flex_col().gap(px(14.)).children(body))
+            .into_any_element()
+    }
+
+    /// Indicador de contexto del compositor (Modo Código): anillo con el
+    /// porcentaje y, al pulsarlo, el reparto de la ventana.
+    fn render_context_gauge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let usage = self.context_usage?;
+        let ratio = usage.ratio();
+        let color = context_color(ratio);
+        let percent = (ratio * 100.).round() as u32;
+        let label = if self.compacting {
+            "Compactando…".to_string()
+        } else {
+            format!("{percent}%")
+        };
+        let popup = self.context_open.then(|| self.render_context_popup(usage, cx));
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(theme::border()))
+                .child(
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("context-gauge")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(28.))
+                                .px(px(8.))
+                                .rounded(px(theme::RADIUS))
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .text_color(if ratio > 0.5 { color } else { theme::muted() })
+                                .when(self.context_open, |d| d.bg(theme::raised()))
+                                .hover(|s| s.bg(theme::raised()))
+                                .tooltip(tooltip(format!(
+                                    "Contexto: ≈ {} de {} tokens",
+                                    fmt_tokens(usage.used()),
+                                    fmt_tokens(usage.window)
+                                )))
+                                .child(progress_ring(ratio, color))
+                                .child(label)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_context(cx))),
+                        )
+                        .children(popup.map(|popup| popup_layer(popup, true))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_context_popup(&self, usage: ContextUsage, cx: &mut Context<Self>) -> gpui::Div {
+        let ratio = usage.ratio();
+        let color = context_color(ratio);
+        let window = usage.window.max(1) as f32;
+        let free = usage.window.saturating_sub(usage.used());
+        let summary_color = theme::provider(ProviderKind::Anthropic);
+        let segment = |tokens: usize, color: Rgba| {
+            div()
+                .h_full()
+                .w(relative((tokens as f32 / window).min(1.)))
+                .bg(color)
+        };
+        let legend = |label: &str, tokens: usize, color: Rgba| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .child(div().size(px(7.)).rounded(px(2.)).bg(color))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(theme::muted())
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .font_family(theme::MONO)
+                        .text_size(px(11.))
+                        .text_color(theme::text())
+                        .child(fmt_tokens(tokens)),
+                )
+        };
+        let can_compact = self.current.is_some() && !self.is_running() && !self.compacting;
+        div()
+            .occlude()
+            .w(px(270.))
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .bg(theme::panel())
+            .border_1()
+            .border_color(theme::border_strong())
+            .rounded(px(theme::RADIUS_LG))
+            .shadow_md()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.context_open = false;
+                this.context_closed_at = Some(Instant::now());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child("Contexto"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(format!("{}%", (ratio * 100.).round() as u32)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::faint())
+                    .child(format!(
+                        "≈ {} de {} tokens",
+                        fmt_tokens(usage.used()),
+                        fmt_tokens(usage.window)
+                    )),
+            )
+            .child(
+                // Barra apilada con una marca en el umbral de compactado.
+                div()
+                    .relative()
+                    .h(px(6.))
+                    .rounded(px(3.))
+                    .bg(theme::raised())
+                    .overflow_hidden()
+                    .flex()
+                    .child(segment(usage.system, theme::muted()))
+                    .child(segment(usage.summary, summary_color))
+                    .child(segment(usage.messages, color))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(context::COMPACT_AT))
+                            .w(px(1.))
+                            .bg(theme::text()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(legend("Instrucciones y herramientas", usage.system, theme::muted()))
+                    .when(usage.summary > 0, |d| {
+                        d.child(legend("Resumen", usage.summary, summary_color))
+                    })
+                    .child(legend("Mensajes", usage.messages, color))
+                    .child(legend("Libre", free, theme::raised())),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(theme::faint())
+                    .child(if usage.summarized > 0 {
+                        format!(
+                            "{} mensajes resumidos. Se compacta automáticamente al {} %.",
+                            usage.summarized,
+                            (context::COMPACT_AT * 100.) as u32
+                        )
+                    } else {
+                        format!(
+                            "Se compacta automáticamente al {} %.",
+                            (context::COMPACT_AT * 100.) as u32
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("compact-now")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(26.))
+                    .rounded(px(theme::RADIUS))
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .text_size(px(12.))
+                    .text_color(if can_compact {
+                        theme::text()
+                    } else {
+                        theme::faint()
+                    })
+                    .when(can_compact, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(theme::raised()))
+                            .on_click(cx.listener(|this, _, _, cx| this.compact_now(cx)))
+                    })
+                    .child("Compactar ahora"),
+            )
+    }
+
+    /// Separador donde empieza la parte que se envía tal cual; despliega el resumen.
+    fn render_summary_divider(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(summary) = &self.summary else {
+            return div().into_any_element();
+        };
+        let expanded = self.summary_expanded;
+        let line = || div().flex_1().h(px(1.)).bg(theme::border());
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .id("summary-divider")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme::faint())
+                    .hover(|s| s.text_color(theme::muted()))
+                    .child(line())
+                    .child(format!(
+                        "Contexto compactado · {} mensajes resumidos",
+                        summary.summarized
+                    ))
+                    .child(icon_glyph(icon::CHEVRON_DOWN, 9., theme::faint()))
+                    .child(line())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.summary_expanded = !this.summary_expanded;
+                        cx.notify();
+                    })),
+            )
+            .when(expanded, |d| {
+                d.child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(theme::RADIUS))
+                        .border_1()
+                        .border_color(theme::border())
+                        .bg(theme::surface())
+                        .text_size(px(13.))
+                        .child(render_markdown(&summary.summary, "summary".to_string())),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Re-dibuja cada segundo mientras el agente trabaja (tiempo transcurrido).
+    fn start_ticker(&mut self, cx: &mut Context<Self>) {
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let running = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        this.run_started.is_some()
+                    })
+                    .unwrap_or(false);
+                if !running {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Qué está haciendo el agente: icono animado, acción y tiempo.
+    fn render_activity(&self) -> AnyElement {
+        let waiting = self
+            .activity
+            .as_deref()
+            .is_some_and(|a| a.starts_with("Esperando"));
+        let text = self.activity.clone().unwrap_or_else(|| "Trabajando…".into());
+        let elapsed = self.run_started.map(|t| fmt_elapsed(t.elapsed().as_secs()));
+        let steps = self.running_steps();
+        let color = if waiting {
+            theme::provider(ProviderKind::Anthropic)
+        } else {
+            theme::accent()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .child(spinner("activity-spin", 13., color))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::muted())
+                    .child(shimmer("activity-text", text)),
+            )
+            .children(elapsed.map(|elapsed| {
+                let detail = if steps > 0 {
+                    format!("{elapsed} · {steps} {}", if steps == 1 { "paso" } else { "pasos" })
+                } else {
+                    elapsed
+                };
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .font_family(theme::MONO)
+                    .text_color(theme::faint())
+                    .child(detail)
+            }))
+            .into_any_element()
+    }
+
+    /// Herramientas usadas en la respuesta en curso (desde el último mensaje del usuario).
+    fn running_steps(&self) -> usize {
+        self.messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role != Role::User)
+            .map(|m| m.body.tool_calls.len())
+            .sum()
+    }
+
+    /// Lista de tareas del agente, encima del compositor.
+    fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.plan.is_empty() {
+            return None;
+        }
+        let total = self.plan.len();
+        let done = self
+            .plan
+            .iter()
+            .filter(|i| i.status == PlanStatus::Completed)
+            .count();
+        let current = self
+            .plan
+            .iter()
+            .find(|i| i.status == PlanStatus::InProgress)
+            .map(|i| i.content.clone());
+        let open = self.plan_open;
+        let live = self.current.is_some() && self.current == self.running_conversation;
+        let rows = self.plan.iter().enumerate().map(|(i, item)| {
+            let marker = match item.status {
+                PlanStatus::Completed => icon_glyph(icon::CHECK, 12., theme::success()).into_any_element(),
+                PlanStatus::InProgress if live => {
+                    spinner(SharedString::from(format!("plan-spin-{i}")), 12., theme::accent())
+                        .into_any_element()
+                }
+                PlanStatus::InProgress => div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(theme::accent())
+                    .into_any_element(),
+                PlanStatus::Pending => div()
+                    .size(px(9.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .into_any_element(),
+            };
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(marker),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .map(|d| match item.status {
+                            PlanStatus::Completed => d.text_color(theme::faint()).line_through(),
+                            PlanStatus::InProgress => d
+                                .text_color(theme::text())
+                                .font_weight(gpui::FontWeight::MEDIUM),
+                            PlanStatus::Pending => d.text_color(theme::muted()),
+                        })
+                        .child(item.content.clone()),
+                )
+        });
+        let card = div()
+            .w_full()
+            .max_w(px(740.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::panel())
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("plan-header")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(32.))
+                    .px(px(12.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::surface()))
+                    .child(icon_glyph(icon::LIST, 13., theme::faint()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child("Tareas"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(48.))
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(theme::raised())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(done as f32 / total as f32))
+                                    .bg(theme::success()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(theme::MONO)
+                            .text_size(px(11.))
+                            .text_color(theme::faint())
+                            .child(format!("{done}/{total}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(theme::muted())
+                            .when(!open, |d| d.children(current)),
+                    )
+                    .child(icon_glyph(icon::CHEVRON_DOWN, 9., theme::faint()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.plan_open = !this.plan_open;
+                        cx.notify();
+                    })),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .id("plan-list")
+                        .max_h(px(168.))
+                        .overflow_y_scroll()
+                        .px(px(12.))
+                        .pt(px(2.))
+                        .pb(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(rows),
+                )
+            });
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .px(px(20.))
+                .pt(px(6.))
+                .child(enter(card, "plan-card", 6.))
+                .into_any_element(),
+        )
+    }
+
+    /// Línea de estado mientras el modelo trabaja (preámbulos de Codex).
+    fn render_progress(text: &str) -> AnyElement {
+        let line = text.trim().lines().last().unwrap_or("").trim().to_string();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(theme::faint())
+            .child(icon_glyph(icon::SPARKLE, 13., theme::faint()))
+            .child(div().flex_1().min_w_0().truncate().child(line))
+            .into_any_element()
+    }
+
+    fn render_message(
+        &self,
+        message: &Message,
+        tool_results: &HashMap<&str, &str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let provider = message.provider.as_deref().and_then(ProviderKind::parse);
         match message.role {
             Role::User => {
                 let attachments = self
@@ -540,162 +2262,418 @@ impl ChatView {
                     .cloned()
                     .unwrap_or_default();
                 div()
+                    .w_full()
                     .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .max_w(px(640.))
-                            .p_3()
-                            .rounded_lg()
-                            .bg(rgb(0x2b3a5c))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .when(!message.body.text.is_empty(), |d| {
-                                d.child(message.body.text.clone())
-                            })
-                            .when(!attachments.is_empty(), |d| {
-                                d.child(div().flex().flex_wrap().gap_2().children(
-                                    attachments.iter().map(|a| self.render_attachment(a)),
-                                ))
-                            }),
-                    )
+                    .flex_col()
+                    .items_end()
+                    .gap(px(6.))
+                    .when(!message.body.text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(relative(0.78))
+                                .px(px(14.))
+                                .py(px(9.))
+                                .rounded(px(14.))
+                                .bg(theme::raised())
+                                .text_size(px(15.))
+                                .line_height(px(24.))
+                                .child(message.body.text.clone()),
+                        )
+                    })
+                    .when(!attachments.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(relative(0.78))
+                                .flex()
+                                .flex_wrap()
+                                .justify_end()
+                                .gap_2()
+                                .children(attachments.iter().map(|a| self.render_attachment(a))),
+                        )
+                    })
                     .into_any_element()
             }
             Role::Assistant => {
                 let artifacts = self.artifacts.get(&message.id).cloned().unwrap_or_default();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .max_w(px(760.))
-                    .when(!message.body.text.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .p_3()
-                                .rounded_lg()
-                                .bg(theme::panel())
-                                .child(message.body.text.clone()),
-                        )
-                    })
-                    .children(message.body.tool_calls.iter().map(|call| {
-                        let args: String = call.arguments.to_string().chars().take(160).collect();
-                        div()
-                            .text_xs()
-                            .font_family(theme::MONO)
-                            .text_color(theme::muted())
-                            .child(format!("› {}({args})", call.name))
-                    }))
-                    .children(artifacts.iter().map(|a| self.render_artifact(a, cx)))
-                    .child(div().text_xs().text_color(theme::muted()).child(format!(
-                        "{} · {}",
-                        message.provider.clone().unwrap_or_default(),
-                        message.model.clone().unwrap_or_default()
-                    )))
-                    .into_any_element()
+                let mut body: Vec<AnyElement> = Vec::new();
+                if !message.body.text.is_empty() {
+                    body.push(render_markdown(
+                        &message.body.text,
+                        format!("msg-{}", message.id),
+                    ));
+                }
+                let live = self.current.is_some() && self.current == self.running_conversation;
+                for call in &message.body.tool_calls {
+                    let result = tool_results.get(call.id.as_str()).copied();
+                    let status = match result {
+                        Some(text) => classify_result(&call.name, text),
+                        None if live && self.awaiting_call.as_deref() == Some(&call.id) => {
+                            ToolStatus::Awaiting
+                        }
+                        None if live => ToolStatus::Running,
+                        None => ToolStatus::Interrupted,
+                    };
+                    let call_id = call.id.clone();
+                    body.push(render_tool_card(
+                        ToolCard {
+                            call,
+                            status,
+                            result,
+                            diff: self.edit_diffs.get(&call.id).map(Vec::as_slice),
+                            expanded: self.expanded_tools.contains(&call.id),
+                        },
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.expanded_tools.remove(&call_id) {
+                                this.expanded_tools.insert(call_id.clone());
+                            }
+                            cx.notify();
+                        }),
+                    ));
+                }
+                for artifact in &artifacts {
+                    body.push(self.render_artifact(artifact, cx));
+                }
+                Self::assistant_frame(provider, message.model.clone(), body)
             }
             Role::Tool => {
-                let preview: String = message.body.text.chars().take(300).collect();
+                let preview: String = message.body.text.chars().take(400).collect();
+                let color = theme::provider_or_accent(provider);
                 div()
-                    .text_xs()
-                    .font_family(theme::MONO)
-                    .text_color(theme::muted())
-                    .pl_3()
+                    .ml(px(3.))
+                    .pl(px(13.))
                     .border_l_2()
-                    .border_color(theme::border())
+                    .border_color(theme::tint(color, 0.25))
+                    .text_size(px(12.))
+                    .font_family(theme::MONO)
+                    .text_color(theme::faint())
+                    .line_clamp(2)
                     .child(format!(
-                        "{} → {preview}",
+                        "{}: {preview}",
                         message.body.tool_name.clone().unwrap_or_default()
                     ))
                     .into_any_element()
             }
             Role::System => div()
-                .text_xs()
+                .text_size(px(12.))
                 .text_color(theme::muted())
                 .child(message.body.text.clone())
                 .into_any_element(),
         }
     }
 
-    fn render_composer(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let running = self.is_running();
+    fn render_empty_state(&self) -> gpui::Div {
+        let (glyph, hint) = match self.mode {
+            ConversationMode::Chat => (icon::CHAT, "Escribe para empezar"),
+            ConversationMode::Code if self.workspace.is_none() => {
+                (icon::FOLDER, "Abre una carpeta para empezar")
+            }
+            ConversationMode::Code => (icon::CODE, "Pide un cambio en el proyecto"),
+        };
         div()
-            .p_3()
-            .border_t_1()
-            .border_color(theme::border())
-            .bg(theme::panel())
+            .w_full()
+            .pt(px(180.))
             .flex()
             .flex_col()
-            .gap_2()
-            .when(!self.pending_attachments.is_empty(), |d| {
-                d.child(
-                    div().flex().flex_wrap().gap_2().children(
-                        self.pending_attachments
-                            .iter()
-                            .enumerate()
-                            .map(|(i, attachment)| {
-                                div()
-                                    .id(SharedString::from(format!("pending-{i}")))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(theme::surface())
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::removed_bg()))
-                                    .child(format!(
-                                        "{} {}  ✕",
-                                        if attachment.kind == AttachmentKind::Image {
-                                            "Imagen:"
-                                        } else {
-                                            "Documento:"
-                                        },
-                                        attachment.file_name
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if i < this.pending_attachments.len() {
-                                            this.pending_attachments.remove(i);
-                                        }
-                                        cx.notify();
-                                    }))
-                            }),
-                    ),
-                )
-            })
+            .items_center()
+            .gap(px(10.))
+            .child(icon_glyph(glyph, 28., theme::border_strong()))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(button(
-                        "attach",
-                        "Adjuntar",
-                        cx.listener(|this, _, _, cx| this.pick_attachments(cx)),
-                    ))
-                    .child(div().flex().flex_1().min_w_0().child(self.input.clone()))
-                    .child(styled_button(
-                        "send",
-                        if running { "Generando…" } else { "Enviar" },
-                        if running {
-                            theme::surface()
-                        } else {
-                            theme::accent()
-                        },
-                        cx.listener(|this, _, _, cx| this.send(cx)),
-                    )),
+                    .text_size(px(13.))
+                    .text_color(theme::faint())
+                    .child(hint),
             )
     }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let running = self.is_running();
+        let color = theme::provider_or_accent(self.selection.read(cx).provider);
+        let ready = !running && !self.input.read(cx).text().trim().is_empty();
+        div()
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .px(px(20.))
+            .pt(px(6.))
+            .pb(px(16.))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(740.))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .shadow_md()
+                    .when(!self.pending_attachments.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .px(px(10.))
+                                .pt(px(8.))
+                                .children(self.pending_attachments.iter().enumerate().map(
+                                    |(i, attachment)| {
+                                        let glyph = if attachment.kind == AttachmentKind::Image {
+                                            icon::IMAGE
+                                        } else {
+                                            icon::DOCUMENT
+                                        };
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .pl(px(8.))
+                                            .pr(px(2.))
+                                            .h(px(24.))
+                                            .rounded(px(theme::RADIUS))
+                                            .border_1()
+                                            .border_color(theme::border())
+                                            .bg(theme::surface())
+                                            .text_size(px(12.))
+                                            .child(icon_glyph(glyph, 13., theme::muted()))
+                                            .child(attachment.file_name.clone())
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("pending-{i}")))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size(px(18.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::removed_bg()))
+                                                    .child(icon_glyph(
+                                                        icon::CLOSE,
+                                                        11.,
+                                                        theme::muted(),
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if i < this.pending_attachments.len() {
+                                                                this.pending_attachments.remove(i);
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .px(px(14.))
+                            .pt(px(12.))
+                            .pb(px(6.))
+                            .text_size(px(14.))
+                            .child(self.input.clone()),
+                    )
+                    .child(
+                        // Los controles pasan a otra línea si no caben; el botón de
+                        // enviar queda siempre a la derecha.
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(6.))
+                            .min_h(px(40.))
+                            .pl(px(6.))
+                            .pr(px(6.))
+                            .pb(px(5.))
+                            .child(
+                            div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .id("attach")
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(28.))
+                                    .rounded(px(theme::RADIUS))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::raised()))
+                                    .child(icon_glyph(icon::ATTACH, 15., theme::muted()))
+                                    .tooltip(tooltip("Adjuntar"))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.pick_attachments(cx)),
+                                    ),
+                            )
+                            .child(self.selection.clone())
+                            .children(self.permissions.clone().map(|picker| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(theme::border()),
+                                    )
+                                    .child(picker)
+                            }))
+                            .children(self.render_context_gauge(cx))
+                            .child(self.usage.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("send")
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(30.))
+                                    .rounded(px(8.))
+                                    .bg(if ready { color } else { theme::raised() })
+                                    .when(ready, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.opacity(0.88))
+                                            .active(|s| s.opacity(0.75))
+                                    })
+                                    .child(icon_glyph(
+                                        icon::SEND,
+                                        15.,
+                                        if ready {
+                                            theme::on_accent()
+                                        } else {
+                                            theme::faint()
+                                        },
+                                    ))
+                                    .tooltip(tooltip(if running {
+                                        "Generando…"
+                                    } else {
+                                        "Enviar"
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// Fecha corta para la lista de conversaciones.
+fn short_date(rfc3339: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .map(|d| d.format("%d/%m").to_string())
+        .unwrap_or_default()
 }
 
 impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let showing_run = self.current.is_some() && self.current == self.running_conversation;
-        let messages: Vec<AnyElement> = self
-            .messages
-            .clone()
+        let all_messages = self.messages.clone();
+        // Resultados de herramientas emparejados con su llamada: se muestran
+        // dentro de la tarjeta de la llamada en lugar de como mensaje aparte.
+        let call_ids: HashSet<&str> = all_messages
             .iter()
-            .map(|m| self.render_message(m, cx))
+            .flat_map(|m| m.body.tool_calls.iter().map(|c| c.id.as_str()))
             .collect();
+        let tool_results: HashMap<&str, &str> = all_messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| {
+                let id = m.body.tool_call_id.as_deref()?;
+                call_ids.contains(id).then_some((id, m.body.text.as_str()))
+            })
+            .collect();
+        // Posición del último mensaje resumido: el separador va justo después.
+        let summary_end = self.summary.as_ref().and_then(|s| {
+            all_messages
+                .iter()
+                .position(|m| m.id == s.last_message_id)
+        });
+        let mut messages: Vec<AnyElement> = Vec::new();
+        let mut divider_done = summary_end.is_none();
+        for (i, m) in all_messages.iter().enumerate() {
+            if m.role == Role::Tool
+                && m.body
+                    .tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| tool_results.contains_key(id))
+            {
+                continue;
+            }
+            if !divider_done && summary_end.is_some_and(|end| i > end) {
+                divider_done = true;
+                messages.push(self.render_summary_divider(cx));
+            }
+            messages.push(
+                enter(
+                    div().w_full().child(self.render_message(m, &tool_results, cx)),
+                    SharedString::from(format!("msg-in-{}", m.id)),
+                    6.,
+                )
+                .into_any_element(),
+            );
+        }
+        if !divider_done {
+            messages.push(self.render_summary_divider(cx));
+        }
+        let active_provider = self.running_model.as_ref().map(|(p, _)| *p);
+        let active_model = self.running_model.as_ref().map(|(_, m)| m.clone());
+
+        let column = div()
+            .w_full()
+            .max_w(px(780.))
+            .px(px(20.))
+            .pt(px(24.))
+            .pb(px(32.))
+            .flex()
+            .flex_col()
+            .gap(px(28.))
+            .when(self.messages.is_empty() && !showing_run, |d| {
+                d.child(self.render_empty_state())
+            })
+            .children(messages)
+            .when(showing_run, |d| {
+                let mut body: Vec<AnyElement> = Vec::new();
+                if let Some(progress) = &self.pending_progress {
+                    body.push(Self::render_progress(progress));
+                }
+                if !self.pending_text.is_empty() {
+                    body.push(render_markdown(&self.pending_text, "pending"));
+                }
+                body.push(self.render_activity());
+                d.child(Self::assistant_frame(
+                    active_provider,
+                    active_model.clone(),
+                    body,
+                ))
+            })
+            .children(self.error.clone().map(|e| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS))
+                    .border_1()
+                    .border_color(theme::tint(theme::danger(), 0.45))
+                    .bg(theme::tint(theme::danger(), 0.07))
+                    .text_size(px(13.))
+                    .text_color(theme::danger())
+                    .child(icon_glyph(icon::WARNING, 15., theme::danger()))
+                    .child(div().flex_1().min_w_0().max_w(px(740.)).child(e))
+            }))
+            .children(self.notice.clone().map(|n| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(theme::success())
+                    .child(icon_glyph(icon::CHECK, 13., theme::success()))
+                    .child(n)
+            }));
 
         let thread = div()
             .id("message-thread")
@@ -703,59 +2681,19 @@ impl Render for ChatView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .when(self.messages.is_empty() && !showing_run, |d| {
-                d.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .child(match self.mode {
-                            ConversationMode::Chat => "Empieza una conversación. Puedes adjuntar imágenes y documentos, pedir imágenes o gráficos.",
-                            ConversationMode::Code => "Pide al modelo que explore, lea o modifique archivos de la carpeta abierta.",
-                        }),
-                )
-            })
-            .children(messages)
-            .when(showing_run, |d| {
-                d.child(
-                    div()
-                        .max_w(px(760.))
-                        .p_3()
-                        .rounded_lg()
-                        .bg(theme::panel())
-                        .child(if self.pending_text.is_empty() {
-                            "…".to_string()
-                        } else {
-                            self.pending_text.clone()
-                        }),
-                )
-            })
-            .children(self.error.clone().map(|e| {
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme::removed_bg())
-                    .text_sm()
-                    .text_color(theme::danger())
-                    .child(e)
-            }))
-            .children(self.notice.clone().map(|n| {
-                div().text_xs().text_color(theme::success()).child(n)
-            }));
-
-        let title = self
-            .current
-            .as_ref()
-            .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
-            .map(|c| c.title.clone())
-            .unwrap_or_else(|| DEFAULT_TITLE.to_string());
+            .child(div().w_full().flex().justify_center().child(column));
 
         div()
             .size_full()
             .flex()
+            .when(self.resize_drag.is_some(), |d| d.cursor_col_resize())
+            .on_mouse_move(
+                cx.listener(|this, event: &MouseMoveEvent, _, cx| this.drag_resize(event, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_resize(cx)),
+            )
             .child(self.render_conversation_list(cx))
             .child(
                 div()
@@ -764,16 +2702,75 @@ impl Render for ChatView {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .px_4()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(theme::border())
-                            .child(section_title(title)),
-                    )
                     .child(thread)
+                    .children(self.render_plan(cx))
                     .child(self.render_composer(cx)),
             )
+    }
+}
+
+/// Última lista de tareas del harness (llamada a `update_todos`) en el historial.
+fn plan_from_history(messages: &[Message]) -> Option<Vec<PlanItem>> {
+    messages
+        .iter()
+        .rev()
+        .flat_map(|m| m.body.tool_calls.iter().rev())
+        .find(|call| call.name == "update_todos")
+        .map(|call| crate::tools::code_harness::parse_todos(&call.arguments))
+        .filter(|plan| !plan.is_empty())
+}
+
+/// Tiempo transcurrido: 8 s, 1 min 05 s.
+fn fmt_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        format!("{} min {:02} s", secs / 60, secs % 60)
+    }
+}
+
+/// Color del indicador de contexto: normal, aviso y cerca del compactado.
+fn context_color(ratio: f32) -> Rgba {
+    if ratio >= context::COMPACT_AT {
+        theme::danger()
+    } else if ratio >= 0.5 {
+        theme::provider(ProviderKind::Anthropic)
+    } else {
+        theme::accent()
+    }
+}
+
+/// Tokens en formato corto: 950, 12,4 k, 1 M, 1,05 M.
+fn fmt_tokens(tokens: usize) -> String {
+    let short = |value: f64, decimals: usize, unit: &str| {
+        let number = format!("{value:.decimals$}");
+        let number = if number.contains('.') {
+            number.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &number
+        };
+        format!("{} {unit}", number.replace('.', ","))
+    };
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 999_500 {
+        short(tokens as f64 / 1_000., 1, "k")
+    } else {
+        short(tokens as f64 / 1_000_000., 2, "M")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_tokens;
+
+    #[test]
+    fn token_counts_read_naturally() {
+        assert_eq!(fmt_tokens(950), "950");
+        assert_eq!(fmt_tokens(12_400), "12,4 k");
+        assert_eq!(fmt_tokens(272_000), "272 k");
+        assert_eq!(fmt_tokens(999_958), "1 M");
+        assert_eq!(fmt_tokens(1_000_000), "1 M");
+        assert_eq!(fmt_tokens(1_048_576), "1,05 M");
     }
 }

@@ -56,6 +56,27 @@ CREATE TABLE IF NOT EXISTS artifacts (
     FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS chat_workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- Resumen de la parte antigua de una conversación (autocompactado del Modo Código).
+CREATE TABLE IF NOT EXISTS conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    summary TEXT NOT NULL,
+    last_message_id TEXT NOT NULL,
+    summarized INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS generated_images (
     id TEXT PRIMARY KEY,
     prompt TEXT NOT NULL,
@@ -223,7 +244,7 @@ impl Db {
         let mut stmt = conn
             .prepare(
                 "SELECT id, mode, title, workspace_path, created_at FROM conversations
-                 WHERE mode = ?1 AND (?2 IS NULL OR workspace_path = ?2)
+                 WHERE mode = ?1 AND workspace_path IS ?2
                  ORDER BY created_at DESC",
             )
             .map_err(err)?;
@@ -239,6 +260,125 @@ impl Db {
             })
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    /// Borra una conversación con sus mensajes, adjuntos y artefactos (en cascada).
+    /// Devuelve las rutas de los adjuntos para borrar también los archivos copiados.
+    pub fn delete_conversation(&self, id: &str) -> DbResult<Vec<String>> {
+        let files = self
+            .attachments_for_conversation(id)?
+            .into_iter()
+            .map(|a| a.file_path)
+            .collect();
+        self.lock()
+            .execute("DELETE FROM conversations WHERE id = ?1", params![id])
+            .map_err(err)?;
+        Ok(files)
+    }
+
+    /// Mueve un chat del Modo Chat a otro espacio (`None` = General).
+    pub fn move_conversation(&self, id: &str, workspace: Option<&str>) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "UPDATE conversations SET workspace_path = ?2 WHERE id = ?1 AND mode = 'chat'",
+                params![id, workspace],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- chat_workspaces
+
+    pub fn chat_workspaces(&self) -> DbResult<Vec<ChatWorkspace>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, name, created_at FROM chat_workspaces ORDER BY created_at ASC")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ChatWorkspace {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    pub fn create_chat_workspace(&self, name: &str) -> DbResult<ChatWorkspace> {
+        let workspace = ChatWorkspace {
+            id: new_id(),
+            name: name.to_string(),
+            created_at: now(),
+        };
+        self.lock()
+            .execute(
+                "INSERT INTO chat_workspaces (id, name, created_at) VALUES (?1, ?2, ?3)",
+                params![workspace.id, workspace.name, workspace.created_at],
+            )
+            .map_err(err)?;
+        Ok(workspace)
+    }
+
+    pub fn rename_chat_workspace(&self, id: &str, name: &str) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "UPDATE chat_workspaces SET name = ?1 WHERE id = ?2",
+                params![name, id],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Borra un espacio de trabajo; sus conversaciones pasan al espacio General.
+    pub fn delete_chat_workspace(&self, id: &str) -> DbResult<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(err)?;
+        tx.execute(
+            "UPDATE conversations SET workspace_path = NULL
+             WHERE mode = 'chat' AND workspace_path = ?1",
+            params![id],
+        )
+        .map_err(err)?;
+        tx.execute("DELETE FROM chat_workspaces WHERE id = ?1", params![id])
+            .map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    /// Número de conversaciones de un espacio de trabajo del Modo Chat.
+    pub fn chat_workspace_size(&self, id: &str) -> usize {
+        self.lock()
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE mode = 'chat' AND workspace_path = ?1",
+                params![id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
+            .unwrap_or(0)
+    }
+
+    // ---------------------------------------------------------------- app_settings
+
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.lock()
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(err)?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------- messages
@@ -300,6 +440,46 @@ impl Db {
             })
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    // ---------------------------------------------------------------- resúmenes
+
+    pub fn summary(&self, conversation_id: &str) -> Option<ConversationSummary> {
+        self.lock()
+            .query_row(
+                "SELECT summary, last_message_id, summarized
+                 FROM conversation_summaries WHERE conversation_id = ?1",
+                params![conversation_id],
+                |row| {
+                    Ok(ConversationSummary {
+                        summary: row.get(0)?,
+                        last_message_id: row.get(1)?,
+                        summarized: row.get::<_, i64>(2)? as usize,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    /// Guarda (o sustituye) el resumen que cubre hasta `last_message_id`.
+    pub fn set_summary(
+        &self,
+        conversation_id: &str,
+        summary: &str,
+        last_message_id: &str,
+        summarized: usize,
+    ) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO conversation_summaries
+                     (conversation_id, summary, last_message_id, summarized, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(conversation_id) DO UPDATE SET summary = ?2,
+                     last_message_id = ?3, summarized = ?4, created_at = ?5",
+                params![conversation_id, summary, last_message_id, summarized as i64, now()],
+            )
+            .map_err(err)?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------- attachments

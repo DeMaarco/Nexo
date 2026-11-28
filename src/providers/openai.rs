@@ -1,5 +1,7 @@
-//! OpenAI: Chat Completions con streaming, visión y tool calling, más
-//! generación de imágenes (`/v1/images/generations`).
+//! OpenAI: Responses API con streaming, visión, tool calling y esfuerzo de
+//! razonamiento (admite también los modelos `codex`), más generación de
+//! imágenes (`/v1/images/generations`). El formato Chat Completions se conserva
+//! para OpenRouter.
 
 use std::collections::BTreeMap;
 
@@ -38,12 +40,10 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn chat_stream(&self, request: ChatRequest) -> BoxStream<'static, StreamEvent> {
-        let body = build_chat_body(&request, "developer");
-        chat_completions_stream(
-            format!("{BASE_URL}/chat/completions"),
+        responses_stream(
+            format!("{BASE_URL}/responses"),
             self.api_key.clone(),
-            Vec::new(),
-            body,
+            build_responses_body(&request),
         )
     }
 
@@ -54,24 +54,37 @@ impl LlmProvider for OpenAiProvider {
         let api_key = self.api_key.clone();
         Box::pin(async move {
             // Los modelos GPT Image de primera generación sólo aceptan tamaños estándar.
-            let size = if request.model.starts_with("gpt-image-1") {
-                match request.size {
+            let size = match request.option("size") {
+                Some(size) => size,
+                None if request.model.starts_with("gpt-image-1") => match request.size {
                     ImageSize::Square => "1024x1024",
                     ImageSize::Landscape => "1536x1024",
                     ImageSize::Portrait => "1024x1536",
-                }
-            } else {
-                request.size.as_str()
+                },
+                None => request.size.as_str(),
             };
+            let mut body = json!({
+                "model": request.model,
+                "prompt": request.prompt,
+                "size": size,
+            });
+            // Sólo se envían los parámetros que el modelo admite (ver `image_options`).
+            for key in [
+                "quality",
+                "style",
+                "background",
+                "output_format",
+                "moderation",
+            ] {
+                if let Some(value) = request.option(key) {
+                    body[key] = Value::String(value.to_string());
+                }
+            }
             let value = send_json(
                 http()
                     .post(format!("{BASE_URL}/images/generations"))
                     .bearer_auth(&api_key)
-                    .json(&json!({
-                        "model": request.model,
-                        "prompt": request.prompt,
-                        "size": size,
-                    })),
+                    .json(&body),
             )
             .await?;
             let image = value
@@ -97,7 +110,7 @@ impl LlmProvider for OpenAiProvider {
         })
     }
 
-    fn test_connection(&self) -> BoxFuture<'static, Result<String, String>> {
+    fn list_models(&self) -> BoxFuture<'static, Result<Vec<ModelInfo>, String>> {
         let api_key = self.api_key.clone();
         Box::pin(async move {
             let value = send_json(
@@ -106,11 +119,41 @@ impl LlmProvider for OpenAiProvider {
                     .bearer_auth(&api_key),
             )
             .await?;
-            let count = value
+            let mut entries: Vec<(i64, ModelInfo)> = value
                 .get("data")
                 .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            Ok(format!("Conexión correcta ({count} modelos disponibles)"))
+                .into_iter()
+                .flatten()
+                .filter_map(|model| {
+                    let id = model.get("id")?.as_str()?.to_string();
+                    let image = ["gpt-image", "dall-e", "chatgpt-image"]
+                        .iter()
+                        .any(|p| id.starts_with(p));
+                    let text = !image && !is_auxiliary_model(&id) && !id.starts_with("sora");
+                    let created = model.get("created").and_then(Value::as_i64).unwrap_or(0);
+                    // Los modelos `codex` están pensados para programar; los `chat` para conversar.
+                    let codex = id.contains("codex");
+                    let chat_only = id.contains("chat-latest") || id.starts_with("chatgpt-");
+                    let reasoning = ["gpt-5", "gpt-6", "gpt-7", "o1", "o3", "o4"]
+                        .iter()
+                        .any(|p| id.starts_with(p))
+                        && !chat_only;
+                    (text || image).then(|| {
+                        let mut info = ModelInfo::new(id.clone(), id);
+                        info.chat = text && !codex;
+                        info.code = text && !chat_only;
+                        info.image = image;
+                        if reasoning {
+                            info.efforts = ["low", "medium", "high", "xhigh"]
+                                .map(String::from)
+                                .to_vec();
+                        }
+                        (created, info)
+                    })
+                })
+                .collect();
+            entries.sort_by(|a, b| b.0.cmp(&a.0));
+            Ok(entries.into_iter().map(|(_, m)| m).collect())
         })
     }
 }
@@ -194,6 +237,9 @@ pub(crate) fn build_chat_body(request: &ChatRequest, system_role: &str) -> Value
         "messages": messages,
         "stream": true,
     });
+    if let Some(effort) = &request.effort {
+        body["reasoning"] = json!({ "effort": effort });
+    }
     if !request.tools.is_empty() {
         body["tools"] = request
             .tools
@@ -316,6 +362,186 @@ pub(crate) fn chat_completions_stream(
                 arguments,
                 thought_signature: None,
             });
+        }
+        yield StreamEvent::Done;
+    })
+}
+
+// ------------------------------------------------------------------ Responses API
+
+/// Construye el cuerpo de `POST /v1/responses`.
+pub(crate) fn build_responses_body(request: &ChatRequest) -> Value {
+    let mut input: Vec<Value> = Vec::new();
+    for message in &request.messages {
+        match message.role {
+            Role::System => {
+                input.push(json!({ "role": "developer", "content": message.text() }));
+            }
+            Role::User => {
+                let content: Vec<Value> = message
+                    .parts
+                    .iter()
+                    .map(|part| match part {
+                        ContentPart::Text(text) => json!({ "type": "input_text", "text": text }),
+                        ContentPart::Image {
+                            mime_type,
+                            data_base64,
+                        } => json!({
+                            "type": "input_image",
+                            "image_url": data_url(mime_type, data_base64),
+                        }),
+                    })
+                    .collect();
+                input.push(json!({ "role": "user", "content": content }));
+            }
+            Role::Assistant => {
+                let text = message.text();
+                if !text.is_empty() {
+                    input.push(json!({ "role": "assistant", "content": text }));
+                }
+                for call in &message.tool_calls {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": call.arguments.to_string(),
+                    }));
+                }
+            }
+            Role::Tool => {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "output": message.text(),
+                }));
+            }
+        }
+    }
+
+    let mut body = json!({
+        "model": request.model,
+        "input": input,
+        "stream": true,
+        "store": false,
+    });
+    if let Some(system) = request.system.as_ref().filter(|s| !s.is_empty()) {
+        body["instructions"] = Value::String(system.clone());
+    }
+    if let Some(effort) = &request.effort {
+        body["reasoning"] = json!({ "effort": effort });
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                    "strict": false,
+                })
+            })
+            .collect();
+    }
+    body
+}
+
+/// Ejecuta una petición a la Responses API en streaming.
+pub(crate) fn responses_stream(
+    url: String,
+    api_key: String,
+    body: Value,
+) -> BoxStream<'static, StreamEvent> {
+    Box::pin(async_stream::stream! {
+        let response = http()
+            .post(url)
+            .bearer_auth(&api_key)
+            .json(&body)
+            .send()
+            .await;
+        let response = match response {
+            Ok(r) => r,
+            Err(e) => {
+                yield StreamEvent::Error(e.to_string());
+                yield StreamEvent::Done;
+                return;
+            }
+        };
+        let response = match check_response(response).await {
+            Ok(r) => r,
+            Err(e) => {
+                yield StreamEvent::Error(e);
+                yield StreamEvent::Done;
+                return;
+            }
+        };
+
+        let mut events = sse_events(response);
+        while let Some(event) = events.next().await {
+            let event = match event {
+                Ok(e) => e,
+                Err(e) => {
+                    yield StreamEvent::Error(e);
+                    break;
+                }
+            };
+            let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
+                continue;
+            };
+            match data.get("type").and_then(Value::as_str).unwrap_or_default() {
+                "response.output_text.delta" => {
+                    if let Some(delta) = data.get("delta").and_then(Value::as_str)
+                        && !delta.is_empty()
+                    {
+                        yield StreamEvent::TextDelta(delta.to_string());
+                    }
+                }
+                "response.output_item.done" => {
+                    let item = &data["item"];
+                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                        let raw = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                        let arguments = if raw.trim().is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+                        };
+                        yield StreamEvent::ToolCall(ToolCall {
+                            id: item
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(crate::db::new_id),
+                            name: item.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                            arguments,
+                            thought_signature: None,
+                        });
+                    }
+                }
+                "response.failed" | "response.incomplete" => {
+                    let message = data
+                        .pointer("/response/error/message")
+                        .or_else(|| data.pointer("/response/incomplete_details/reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("La respuesta no se completó")
+                        .to_string();
+                    yield StreamEvent::Error(message);
+                    break;
+                }
+                "error" => {
+                    let message = data
+                        .get("message")
+                        .or_else(|| data.pointer("/error/message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Error de streaming")
+                        .to_string();
+                    yield StreamEvent::Error(message);
+                    break;
+                }
+                "response.completed" => break,
+                _ => {}
+            }
         }
         yield StreamEvent::Done;
     })
