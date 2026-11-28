@@ -94,6 +94,11 @@ pub fn tool_meta(name: &str) -> ToolMeta {
         "write_file" | "propose_edit" => (icon::FILE, "Escribir", rgb(0xe3b05c)),
         "update_todos" => (icon::LIST, "Tareas", rgb(0x5fca8e)),
         "run_command" => (icon::TERMINAL, "Ejecutar", rgb(0x4fd1a5)),
+        "find_symbol" => (icon::SEARCH, "Definición", rgb(0xc49bff)),
+        "diagnostics" => (icon::WARNING, "Diagnóstico", rgb(0x4fd1a5)),
+        "web_fetch" => (icon::EXPORT, "Web", rgb(0x6fb8ff)),
+        "explore" => (icon::SPARKLE, "Subagente", rgb(0xb59bff)),
+        "present_plan" => (icon::LIST, "Plan", rgb(0x5fca8e)),
         "generate_image" => (icon::IMAGE, "Imagen", rgb(0xf08fc0)),
         "render_native_chart" => (icon::CHART, "Gráfico", rgb(0x6fa6ff)),
         _ => (icon::TOOL, "Herramienta", theme::muted()),
@@ -160,6 +165,15 @@ pub fn tool_subject(call: &ToolCall) -> String {
             format!("{done} de {} completadas", todos.len())
         }
         "run_command" => arg(call, "command").unwrap_or("").to_string(),
+        "find_symbol" => arg(call, "name").unwrap_or("?").to_string(),
+        "diagnostics" => "errores y avisos del proyecto".to_string(),
+        "web_fetch" => arg(call, "url").unwrap_or("?").to_string(),
+        "explore" => arg(call, "task").unwrap_or("").to_string(),
+        "present_plan" => arg(call, "plan")
+            .and_then(|p| p.lines().find(|l| !l.trim().is_empty()))
+            .unwrap_or("")
+            .trim_start_matches(['#', ' '])
+            .to_string(),
         "generate_image" => arg(call, "prompt").unwrap_or("").to_string(),
         _ => call
             .arguments
@@ -202,7 +216,10 @@ pub fn exit_code(result: &str) -> Option<i64> {
 
 pub fn classify_result(name: &str, result: &str) -> ToolStatus {
     let head = result.trim_start();
-    if head.starts_with("Error") || head.starts_with("Tiempo agotado") {
+    if head.starts_with("Error")
+        || head.starts_with("Tiempo agotado")
+        || head.starts_with("Detenido por el usuario")
+    {
         ToolStatus::Failed
     } else if head.starts_with("El usuario rechazó") {
         ToolStatus::Rejected
@@ -271,6 +288,17 @@ fn result_summary(name: &str, result: &str) -> Option<String> {
         "edit_file" | "write_file" | "propose_edit" if result.starts_with("Sin cambios") => {
             Some("sin cambios".into())
         }
+        "find_symbol" if result.starts_with("No se encontró") => Some("no encontrada".into()),
+        "find_symbol" => Some(plural(content().count(), "definición", "definiciones")),
+        "diagnostics" => {
+            let first = result.lines().next().unwrap_or("");
+            if first.contains("sin errores") {
+                Some("sin errores".into())
+            } else {
+                first.rsplit_once("): ").map(|(_, s)| s.to_string())
+            }
+        }
+        "present_plan" if result.starts_with("El usuario aprobó") => Some("aprobado".into()),
         _ => None,
     }
 }
@@ -453,6 +481,12 @@ fn diff_separator(text: &str) -> impl IntoElement {
 
 // ------------------------------------------------------------------ tarjeta
 
+thread_local! {
+    /// Errores al revertir una edición, por id de llamada (se muestran en su tarjeta).
+    static REVERT_ERRORS: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        Default::default();
+}
+
 pub struct ToolCard<'a> {
     pub call: &'a ToolCall,
     pub status: ToolStatus,
@@ -518,6 +552,16 @@ pub fn render_tool_card(
     let subject = tool_subject(call);
     let is_edit = matches!(call.name.as_str(), "edit_file" | "write_file" | "propose_edit");
     let is_command = call.name == "run_command";
+
+    // Las ediciones con checkpoint se pueden revertir; su diff también sirve
+    // para conversaciones antiguas (los diffs en memoria se pierden al cerrar).
+    let checkpoint = is_edit
+        .then(|| crate::workspace::checkpoints::cached(&id))
+        .flatten();
+    let diff = diff.or_else(|| checkpoint.as_ref().map(|c| c.diff.as_slice()));
+    let reverted = checkpoint.as_ref().is_some_and(|c| c.checkpoint.reverted);
+    let can_revert = checkpoint.is_some() && !reverted && status == ToolStatus::Done;
+    let revert_error = REVERT_ERRORS.with(|e| e.borrow().get(&id).cloned());
 
     let stats = diff
         .map(diff_stats)
@@ -613,6 +657,47 @@ pub fn render_tool_card(
                 .text_color(color)
                 .child(format!("exit {c}"))
         }))
+        .when(reverted, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(theme::faint())
+                    .child("revertido"),
+            )
+        })
+        .when(can_revert, |d| {
+            let revert_id = id.clone();
+            d.child(
+                div()
+                    .id(SharedString::from(format!("tool-revert-{id}")))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(20.))
+                    .px(px(6.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme::muted())
+                    .hover(|s| s.bg(theme::removed_bg()).text_color(theme::text()))
+                    .child(icon_glyph(icon::REFRESH, 11., theme::muted()))
+                    .child("Revertir")
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let result = crate::workspace::checkpoints::revert(&revert_id);
+                        REVERT_ERRORS.with(|errors| {
+                            let mut errors = errors.borrow_mut();
+                            match result {
+                                Ok(_) => errors.remove(&revert_id),
+                                Err(e) => errors.insert(revert_id.clone(), e),
+                            };
+                        });
+                        window.refresh();
+                    }),
+            )
+        })
         .child(status_indicator(&id, status, meta.color))
         .when(expandable, |d| {
             d.child(
@@ -720,6 +805,14 @@ pub fn render_tool_card(
                     .flex()
                     .flex_col()
                     .child(header)
+                    .children(revert_error.map(|e| {
+                        div()
+                            .px(px(10.))
+                            .pb(px(8.))
+                            .text_size(px(12.))
+                            .text_color(theme::danger())
+                            .child(e)
+                    }))
                     .children(reason.map(|r| {
                         div()
                             .px(px(10.))

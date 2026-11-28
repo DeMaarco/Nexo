@@ -1,4 +1,5 @@
 pub mod models;
+pub mod search;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -103,6 +104,17 @@ CREATE TABLE IF NOT EXISTS model_prices (
     PRIMARY KEY (provider, model)
 );
 
+-- Hilo de Codex de cada conversación, para reanudarlo con su contexto
+-- (comandos, archivos leídos…). `synced_message_id` es el último mensaje
+-- que el hilo ya conoce.
+CREATE TABLE IF NOT EXISTS codex_threads (
+    conversation_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    synced_message_id TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS generated_images (
     id TEXT PRIMARY KEY,
     prompt TEXT NOT NULL,
@@ -119,6 +131,29 @@ pub type DbResult<T> = Result<T, String>;
 
 fn err(e: rusqlite::Error) -> String {
     e.to_string()
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> DbResult<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(err)?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(err)?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+        ))
+        .map_err(err)?;
+    }
+    Ok(())
 }
 
 pub fn new_id() -> String {
@@ -141,6 +176,15 @@ impl Db {
     pub fn open(path: &Path) -> DbResult<Self> {
         let conn = Connection::open(path).map_err(err)?;
         conn.execute_batch(MIGRATIONS).map_err(err)?;
+        // Columnas añadidas después de la primera versión del esquema.
+        for (table, column, declaration) in [
+            ("generated_images", "options_json", "TEXT"),
+            ("generated_images", "batch_id", "TEXT"),
+            ("generated_images", "parent_id", "TEXT"),
+            ("generated_images", "favorite", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            add_column_if_missing(&conn, table, column, declaration)?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -286,6 +330,77 @@ impl Db {
             })
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    /// Busca en los títulos y en los mensajes del usuario y del modelo. En el
+    /// Modo Chat busca en todos los espacios; en el Modo Código, sólo en la
+    /// carpeta `workspace_path`.
+    pub fn search_conversations(
+        &self,
+        mode: ConversationMode,
+        workspace_path: Option<&str>,
+        query: &str,
+    ) -> DbResult<Vec<search::SearchHit>> {
+        let terms = search::terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scoped = mode == ConversationMode::Code;
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, mode, title, workspace_path, created_at FROM conversations
+                 WHERE mode = ?1 AND (?2 = 0 OR workspace_path IS ?3)",
+            )
+            .map_err(err)?;
+        let conversations = stmt
+            .query_map(params![mode.as_str(), scoped as i64, workspace_path], |row| {
+                Ok(Conversation {
+                    id: row.get(0)?,
+                    mode: ConversationMode::parse(&row.get::<_, String>(1)?),
+                    title: row.get(2)?,
+                    workspace_path: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.conversation_id, m.id, m.content FROM messages m
+                 JOIN conversations c ON c.id = m.conversation_id
+                 WHERE c.mode = ?1 AND (?2 = 0 OR c.workspace_path IS ?3)
+                   AND m.role IN ('user', 'assistant')
+                 ORDER BY m.created_at ASC, m.rowid ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![mode.as_str(), scoped as i64, workspace_path], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(err)?;
+        let mut messages: std::collections::HashMap<String, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let (conversation, id, content) = row.map_err(err)?;
+            let text = MessageBody::from_json(&content).text;
+            if !text.trim().is_empty() {
+                messages.entry(conversation).or_default().push((id, text));
+            }
+        }
+        let candidates = conversations
+            .into_iter()
+            .map(|conversation| search::Candidate {
+                messages: messages.remove(&conversation.id).unwrap_or_default(),
+                conversation,
+            })
+            .collect();
+        Ok(search::rank(candidates, &terms))
     }
 
     /// Borra una conversación con sus mensajes, adjuntos y artefactos (en cascada).
@@ -442,6 +557,91 @@ impl Db {
             )
             .map_err(err)?;
         Ok(message)
+    }
+
+    /// Reescribe el contenido de un mensaje (p. ej. el del agente mientras trabaja).
+    pub fn update_message_body(&self, id: &str, body: &MessageBody) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "UPDATE messages SET content = ?2 WHERE id = ?1",
+                params![id, body.to_json()],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn delete_message(&self, id: &str) -> DbResult<()> {
+        self.lock()
+            .execute("DELETE FROM messages WHERE id = ?1", params![id])
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Borra los mensajes posteriores a `message_id` para volver a generar la
+    /// respuesta desde él (al editarlo o regenerar). El hilo de Codex se olvida
+    /// porque recuerda lo borrado, y el resumen también si cubría ese mensaje.
+    pub fn rewind_after(&self, conversation_id: &str, message_id: &str) -> DbResult<()> {
+        let messages = self.messages(conversation_id)?;
+        let pos = messages
+            .iter()
+            .position(|m| m.id == message_id)
+            .ok_or("El mensaje ya no existe")?;
+        let summary_covers = self
+            .summary(conversation_id)
+            .and_then(|s| messages.iter().position(|m| m.id == s.last_message_id))
+            .is_some_and(|end| end >= pos);
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        for message in &messages[pos + 1..] {
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![message.id])
+                .map_err(err)?;
+        }
+        tx.execute(
+            "DELETE FROM codex_threads WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .map_err(err)?;
+        if summary_covers {
+            tx.execute(
+                "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
+                params![conversation_id],
+            )
+            .map_err(err)?;
+        }
+        tx.commit().map_err(err)
+    }
+
+    // ---------------------------------------------------------------- codex_threads
+
+    /// Hilo de Codex de una conversación y el último mensaje que conoce.
+    pub fn codex_thread(&self, conversation_id: &str) -> Option<(String, Option<String>)> {
+        self.lock()
+            .query_row(
+                "SELECT thread_id, synced_message_id FROM codex_threads WHERE conversation_id = ?1",
+                params![conversation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok()
+    }
+
+    pub fn set_codex_thread(
+        &self,
+        conversation_id: &str,
+        thread_id: &str,
+        synced_message_id: Option<&str>,
+    ) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO codex_threads (conversation_id, thread_id, synced_message_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(conversation_id) DO UPDATE SET
+                    thread_id = excluded.thread_id,
+                    synced_message_id = excluded.synced_message_id,
+                    updated_at = excluded.updated_at",
+                params![conversation_id, thread_id, synced_message_id, now()],
+            )
+            .map_err(err)?;
+        Ok(())
     }
 
     pub fn messages(&self, conversation_id: &str) -> DbResult<Vec<Message>> {
@@ -747,8 +947,9 @@ impl Db {
     pub fn insert_generated_image(&self, image: &GeneratedImage) -> DbResult<()> {
         self.lock()
             .execute(
-                "INSERT INTO generated_images (id, prompt, provider, model, file_path, width, height, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO generated_images (id, prompt, provider, model, file_path, width, height,
+                     created_at, options_json, batch_id, parent_id, favorite)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     image.id,
                     image.prompt,
@@ -757,7 +958,11 @@ impl Db {
                     image.file_path,
                     image.width,
                     image.height,
-                    image.created_at
+                    image.created_at,
+                    image.options_json,
+                    image.batch_id,
+                    image.parent_id,
+                    image.favorite as i64
                 ],
             )
             .map_err(err)?;
@@ -768,8 +973,9 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT id, prompt, provider, model, file_path, width, height, created_at
-                 FROM generated_images ORDER BY created_at DESC",
+                "SELECT id, prompt, provider, model, file_path, width, height, created_at,
+                     options_json, batch_id, parent_id, favorite
+                 FROM generated_images ORDER BY created_at DESC, rowid DESC",
             )
             .map_err(err)?;
         let rows = stmt
@@ -783,9 +989,31 @@ impl Db {
                     width: row.get(5)?,
                     height: row.get(6)?,
                     created_at: row.get(7)?,
+                    options_json: row.get(8)?,
+                    batch_id: row.get(9)?,
+                    parent_id: row.get(10)?,
+                    favorite: row.get::<_, i64>(11)? != 0,
                 })
             })
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    pub fn set_image_favorite(&self, id: &str, favorite: bool) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "UPDATE generated_images SET favorite = ?2 WHERE id = ?1",
+                params![id, favorite as i64],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Quita una imagen de la galería (el archivo lo borra quien llama).
+    pub fn delete_generated_image(&self, id: &str) -> DbResult<()> {
+        self.lock()
+            .execute("DELETE FROM generated_images WHERE id = ?1", params![id])
+            .map_err(err)?;
+        Ok(())
     }
 }

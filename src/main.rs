@@ -5,10 +5,13 @@ mod providers;
 mod tools {
     pub mod chat_artifacts;
     pub mod code_harness;
+    pub mod explore;
 }
 mod workspace {
     pub mod attachments;
+    pub mod checkpoints;
     pub mod fs_guard;
+    pub mod git;
 }
 mod ui {
     pub mod app_shell;

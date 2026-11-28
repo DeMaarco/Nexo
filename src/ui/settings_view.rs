@@ -784,7 +784,47 @@ impl SettingsView {
             .child(header)
             .child(account)
             .when(matches!(self.codex, CodexState::SignedIn(_)), |d| {
+                let extensions = cx
+                    .global::<crate::db::Db>()
+                    .setting(crate::providers::codex::EXTENSIONS_KEY)
+                    .as_deref()
+                    == Some("on");
                 d.child(settings_row(icon::CHAT, "Chat y código").child(self.codex_picker.clone()))
+                    .child(
+                        settings_row(icon::TOOL, "Extensiones")
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(theme::faint())
+                                    .truncate()
+                                    .child(if extensions {
+                                        "Con skills, plugins y MCP de tu Codex (más lento)"
+                                    } else {
+                                        "Sin skills, plugins ni MCP de tu Codex (más rápido)"
+                                    }),
+                            )
+                            .child(
+                                checkbox(
+                                    "codex-extensions",
+                                    extensions,
+                                    theme::provider(ProviderKind::ChatGpt),
+                                    cx.listener(move |_, _, _, cx| {
+                                        let _ = cx.global::<crate::db::Db>().set_setting(
+                                            crate::providers::codex::EXTENSIONS_KEY,
+                                            if extensions { "off" } else { "on" },
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .tooltip(tooltip(if extensions {
+                                    "Activadas: cada turno carga tus skills, plugins y servidores MCP"
+                                } else {
+                                    "Desactivadas: las skills del propio proyecto sí se usan"
+                                })),
+                            ),
+                    )
             })
             .child(
                 settings_row(icon::KEY, "Credenciales").child(

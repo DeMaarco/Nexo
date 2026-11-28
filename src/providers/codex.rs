@@ -21,7 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 use super::*;
-use crate::db::models::MessageBody;
+use crate::db::models::{MessageBody, SavedPlanItem, StepKind, StepStatus, WorkStep};
 
 /// Ajustes de un turno ejecutado por Codex.
 pub struct CodexTurnSettings {
@@ -416,9 +416,7 @@ pub fn model_total_window(model: &str) -> Option<usize> {
 /// OpenAI (`models_cache.json`): `max_context_window`, el máximo del modelo
 /// (Codex usa por defecto una ventana menor, `context_window`).
 pub fn model_context_limit(model: &str) -> Option<usize> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".codex")))?;
+    let home = codex_home()?;
     let raw = std::fs::read_to_string(home.join("models_cache.json")).ok()?;
     let cache: Value = serde_json::from_str(&raw).ok()?;
     cache
@@ -434,10 +432,14 @@ pub fn model_context_limit(model: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-/// Ajustes de hilo: ventana completa del modelo y herramienta de plan activada
-/// (Nexo muestra el plan como lista de tareas).
+/// Ajustes de hilo: ventana completa del modelo, herramienta de plan activada
+/// (Nexo muestra el plan como lista de tareas) y resúmenes breves del
+/// razonamiento (Nexo los muestra como pasos).
 fn context_config(model: &str) -> Value {
-    let mut config = json!({ "tools.update_plan.enabled": true });
+    let mut config = json!({
+        "tools.update_plan.enabled": true,
+        "model_reasoning_summary": "concise",
+    });
     if let Some(limit) = model_context_limit(model) {
         config["model_context_window"] = json!(limit);
     }
@@ -554,15 +556,21 @@ fn build_input(history: &[ChatMessage]) -> Vec<Value> {
         Some((last, previous)) if last.role == Role::User => (Some(last), previous),
         _ => (None, history),
     };
+    let previous: Vec<(Role, String)> = previous.iter().map(|m| (m.role, m.text())).collect();
+    turn_input(&previous, last)
+}
+
+/// Entrada de un turno: los mensajes previos que el hilo no conoce, como
+/// texto, y el mensaje actual del usuario (con sus imágenes).
+fn turn_input(previous: &[(Role, String)], last: Option<&ChatMessage>) -> Vec<Value> {
     let mut transcript = String::new();
-    for message in previous {
-        let speaker = match message.role {
+    for (role, text) in previous {
+        let speaker = match role {
             Role::User => "Usuario",
             Role::Assistant => "Asistente",
             Role::Tool => "Resultado de herramienta",
             Role::System => "Sistema",
         };
-        let text = message.text();
         if !text.trim().is_empty() {
             transcript.push_str(&format!("{speaker}:\n{text}\n\n"));
         }
@@ -722,12 +730,27 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     Some((start(old)?, start(new)?))
 }
 
-async fn ask(events: &async_channel::Sender<AgentEvent>, kind: ApprovalKind) -> bool {
+async fn ask(cancel: &Cancel, events: &async_channel::Sender<AgentEvent>, kind: ApprovalKind) -> bool {
+    ask_request(cancel, events, kind).await.0
+}
+
+/// Como `ask`, pero devuelve también la solicitud (p. ej. para «Permitir siempre»).
+async fn ask_request(
+    cancel: &Cancel,
+    events: &async_channel::Sender<AgentEvent>,
+    kind: ApprovalKind,
+) -> (bool, ApprovalRequest) {
     let (request, response) = ApprovalRequest::new(kind);
-    if events.send(AgentEvent::Approval(request)).await.is_err() {
-        return false;
+    if events.send(AgentEvent::Approval(request.clone())).await.is_err() {
+        return (false, request);
     }
-    response.await.unwrap_or(false)
+    // Si el usuario detiene el turno mientras decide, se rechaza.
+    let approved = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        approved = response => approved.unwrap_or(false),
+    };
+    (approved, request)
 }
 
 /// Ejecuta un turno de la conversación con Codex y guarda la respuesta.
@@ -755,55 +778,186 @@ async fn turn(
     }
     let settings = executor.codex_settings();
     let history = build_history(&config.db, &config.conversation_id, true)?;
+    let stored_messages = config.db.messages(&config.conversation_id)?;
     let notifications = codex.subscribe();
 
     // Modos de Nexo → política de aprobación y sandbox de Codex.
     let (approval_policy, sandbox) = match settings.permissions {
         None => ("never", "read-only"),
-        Some(PermissionMode::Ask) => ("untrusted", "read-only"),
+        Some(PermissionMode::Ask | PermissionMode::Plan) => ("untrusted", "read-only"),
         Some(PermissionMode::Auto) => ("on-request", "workspace-write"),
         Some(PermissionMode::Full) => ("never", "danger-full-access"),
     };
+    let cwd = settings.cwd.to_string_lossy().into_owned();
+    let lean = config.db.setting(EXTENSIONS_KEY).as_deref() != Some("on");
     let mut thread_params = json!({
         "model": config.model,
-        "cwd": settings.cwd.to_string_lossy(),
+        "cwd": cwd,
         "approvalPolicy": approval_policy,
         "sandbox": sandbox,
-        "ephemeral": true,
-        "serviceName": crate::APP_NAME,
     });
-    if let Some(instructions) = settings.instructions {
+    let mut instructions = settings.instructions.unwrap_or_default();
+    if lean && settings.permissions.is_some() {
+        if !instructions.is_empty() {
+            instructions.push_str("\n\n");
+        }
+        instructions.push_str(LEAN_INSTRUCTIONS);
+    }
+    if !instructions.is_empty() {
         thread_params["developerInstructions"] = Value::String(instructions);
     }
-    let overrides = context_config(&config.model);
-    if !overrides.is_null() {
-        thread_params["config"] = overrides;
+    let mut overrides = context_config(&config.model);
+    if lean {
+        for (key, value) in lean_overrides(&codex, &cwd).await {
+            overrides[key] = value;
+        }
     }
-    let started = codex.request("thread/start", thread_params).await?;
-    let thread_id = started
-        .pointer("/thread/id")
-        .and_then(Value::as_str)
-        .ok_or("Codex no devolvió el hilo")?
-        .to_string();
+    thread_params["config"] = overrides;
 
-    codex
+    // Reanuda el hilo de la conversación (conserva lo que Codex hizo y leyó);
+    // si no hay o no se puede, empieza uno nuevo con el historial como texto.
+    let last_user = history.last().filter(|m| m.role == Role::User);
+    let resumed = match config.db.codex_thread(&config.conversation_id) {
+        Some((thread_id, synced)) => {
+            let mut params = thread_params.clone();
+            params["threadId"] = Value::String(thread_id.clone());
+            params["excludeTurns"] = Value::Bool(true);
+            match codex.request("thread/resume", params).await {
+                Ok(_) => Some((thread_id, synced)),
+                Err(_) => None,
+            }
+        }
+        None => None,
+    };
+    let (thread_id, input) = match resumed {
+        Some((thread_id, synced)) => {
+            // Mensajes que el hilo aún no conoce (p. ej. de otro proveedor),
+            // menos el último del usuario, que va aparte.
+            let start = synced
+                .as_deref()
+                .and_then(|id| stored_messages.iter().position(|m| m.id == id))
+                .map_or(stored_messages.len(), |i| i + 1);
+            let end = stored_messages.len().saturating_sub(usize::from(last_user.is_some()));
+            let unseen: Vec<(Role, String)> = stored_messages
+                .get(start..end)
+                .unwrap_or_default()
+                .iter()
+                .filter(|m| matches!(m.role, Role::User | Role::Assistant))
+                .map(|m| (m.role, m.body.context_text()))
+                .collect();
+            (thread_id, turn_input(&unseen, last_user))
+        }
+        None => {
+            let mut params = thread_params.clone();
+            params["ephemeral"] = Value::Bool(false);
+            params["serviceName"] = Value::String(crate::APP_NAME.into());
+            let started = codex.request("thread/start", params).await?;
+            let thread_id = started
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .ok_or("Codex no devolvió el hilo")?
+                .to_string();
+            (thread_id, build_input(&history))
+        }
+    };
+
+    // El mensaje del agente se crea ya y se va guardando mientras trabaja: si
+    // Nexo se cierra a mitad, lo hecho hasta entonces no se pierde.
+    let message_id = config
+        .db
+        .insert_message(
+            &config.conversation_id,
+            Role::Assistant,
+            &MessageBody::default(),
+            Some(ProviderKind::ChatGpt.as_str()),
+            Some(&config.model),
+        )?
+        .id;
+    config
+        .db
+        .set_codex_thread(&config.conversation_id, &thread_id, Some(&message_id))?;
+
+    let started = codex
         .request("turn/start", {
-            let mut params = json!({ "threadId": thread_id, "input": build_input(&history) });
+            let mut params = json!({ "threadId": thread_id, "input": input });
             if let Some(effort) = &config.effort {
                 params["effort"] = Value::String(effort.clone());
             }
             params
         })
         .await?;
+    let turn_id = started
+        .pointer("/turn/id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // Al detener se pide a Codex que interrumpa el turno y se espera su cierre
+    // (unos segundos como mucho) para guardar lo hecho hasta ese momento.
+    let mut interrupted_at: Option<std::time::Instant> = None;
 
     let mut reply = Reply::default();
+    let mut log = StepLog::new();
+    let mut plan: Vec<SavedPlanItem> = Vec::new();
     let mut file_changes: HashMap<String, Value> = HashMap::new();
     let mut unlabeled_deltas = false;
     let mut images: Vec<(String, ImageOutput)> = Vec::new();
     let mut failure: Option<String> = None;
     let mut usage = TokenUsage::default();
 
-    while let Ok(message) = notifications.recv().await {
+    let save = |reply: &Reply, log: &StepLog, plan: &[SavedPlanItem], done: bool| {
+        let body = MessageBody {
+            text: reply.answer(),
+            steps: log.steps.clone(),
+            plan: plan.to_vec(),
+            elapsed_ms: done.then(|| log.now_ms()),
+            stopped: config.cancel.is_cancelled(),
+            ..Default::default()
+        };
+        let _ = config.db.update_message_body(&message_id, &body);
+    };
+    let _ = events
+        .send(AgentEvent::Steps {
+            message_id: message_id.clone(),
+            steps: Vec::new(),
+        })
+        .await;
+
+    loop {
+        if interrupted_at.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(8)) {
+            break;
+        }
+        let message = if interrupted_at.is_some() {
+            match tokio::time::timeout(std::time::Duration::from_secs(1), notifications.recv()).await {
+                Ok(Ok(message)) => message,
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = config.cancel.cancelled() => {
+                    interrupted_at = Some(std::time::Instant::now());
+                    let _ = events.send(AgentEvent::Activity(Some("Deteniendo…".into()))).await;
+                    if turn_id.is_empty()
+                        || codex
+                            .request(
+                                "turn/interrupt",
+                                json!({ "threadId": thread_id, "turnId": turn_id }),
+                            )
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                message = notifications.recv() => match message {
+                    Ok(message) => message,
+                    Err(_) => break,
+                },
+            }
+        };
+        let mut steps_changed = false;
         match message {
             Incoming::Closed => {
                 failure = Some("Codex se cerró inesperadamente".into());
@@ -820,7 +974,7 @@ async fn turn(
                             .and_then(Value::as_str)
                             .unwrap_or("(comando)")
                             .to_string();
-                        let approved = ask(
+                        let (approved, request) = ask_request(&config.cancel,
                             events,
                             ApprovalKind::Command {
                                 command,
@@ -828,7 +982,12 @@ async fn turn(
                             },
                         )
                         .await;
-                        let decision = if approved { "accept" } else { "decline" };
+                        // «Permitir siempre»: Codex no vuelve a preguntar en esta sesión.
+                        let decision = match (approved, request.always()) {
+                            (true, true) => "acceptForSession",
+                            (true, false) => "accept",
+                            _ => "decline",
+                        };
                         codex.respond(id, json!({ "decision": decision })).await?;
                     }
                     "item/fileChange/requestApproval" => {
@@ -840,7 +999,7 @@ async fn turn(
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let approved = ask(
+                        let approved = ask(&config.cancel, 
                             events,
                             ApprovalKind::Edit {
                                 path: if path.is_empty() {
@@ -886,7 +1045,7 @@ async fn turn(
                         }
                     }
                     "turn/plan/updated" => {
-                        let plan = params
+                        let items = params
                             .get("plan")
                             .and_then(Value::as_array)
                             .into_iter()
@@ -901,24 +1060,30 @@ async fn turn(
                             })
                             .filter(|item| !item.content.is_empty())
                             .collect::<Vec<_>>();
-                        if !plan.is_empty() {
-                            let _ = events.send(AgentEvent::Plan(plan)).await;
+                        if !items.is_empty() {
+                            plan = items.iter().map(PlanItem::to_saved).collect();
+                            save(&reply, &log, &plan, false);
+                            let _ = events.send(AgentEvent::Plan(items)).await;
                         }
                     }
                     "item/started" | "item/completed" => {
                         let item = &params["item"];
-                        if method == "item/started"
-                            && let Some(activity) = describe_item(item)
-                        {
+                        let started = method == "item/started";
+                        if started && let Some(activity) = describe_item(item) {
                             let _ = events.send(AgentEvent::Activity(Some(activity))).await;
                         }
+                        steps_changed = if started {
+                            log.start(item)
+                        } else {
+                            log.complete(item)
+                        };
                         match item.get("type").and_then(Value::as_str) {
                             Some("fileChange") => {
                                 if let Some(id) = item.get("id").and_then(Value::as_str) {
                                     file_changes.insert(id.to_string(), item["changes"].clone());
                                 }
                             }
-                            Some("webSearch") if method == "item/started" => {
+                            Some("webSearch") if started => {
                                 let query = item
                                     .get("query")
                                     .and_then(Value::as_str)
@@ -929,7 +1094,7 @@ async fn turn(
                                 };
                                 let _ = events.send(AgentEvent::Progress(Some(status))).await;
                             }
-                            Some("commandExecution") if method == "item/completed" => {
+                            Some("commandExecution") if !started => {
                                 let command = item
                                     .get("command")
                                     .and_then(Value::as_str)
@@ -951,24 +1116,21 @@ async fn turn(
                                     })
                                     .await;
                             }
-                            Some("imageGeneration") if method == "item/completed" => {
-                                match image_from_item(item) {
-                                    Ok(Some(image)) => images.push(image),
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        let note =
-                                            format!("[No se pudo generar la imagen: {error}]");
-                                        for event in reply.note(note) {
-                                            let _ = events.send(event).await;
-                                        }
+                            Some("imageGeneration") if !started => match image_from_item(item) {
+                                Ok(Some(image)) => images.push(image),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    let note = format!("[No se pudo generar la imagen: {error}]");
+                                    for event in reply.note(note) {
+                                        let _ = events.send(event).await;
                                     }
                                 }
-                            }
+                            },
                             Some("agentMessage") if !unlabeled_deltas => {
                                 let id = item.get("id").and_then(Value::as_str).unwrap_or("");
                                 let commentary =
                                     item.get("phase").and_then(Value::as_str) == Some("commentary");
-                                let full = (method == "item/completed")
+                                let full = (!started)
                                     .then(|| item.get("text").and_then(Value::as_str))
                                     .flatten();
                                 for event in reply.update(id, commentary, full) {
@@ -976,6 +1138,9 @@ async fn turn(
                                 }
                             }
                             _ => {}
+                        }
+                        if !started {
+                            save(&reply, &log, &plan, false);
                         }
                     }
                     "error" => {
@@ -1006,6 +1171,14 @@ async fn turn(
                 }
             }
         }
+        if steps_changed {
+            let _ = events
+                .send(AgentEvent::Steps {
+                    message_id: message_id.clone(),
+                    steps: log.steps.clone(),
+                })
+                .await;
+        }
     }
 
     let _ = config.db.record_usage(
@@ -1015,46 +1188,384 @@ async fn turn(
         Some(&config.conversation_id),
         &usage,
     );
-    let text = reply.answer();
-    if !text.is_empty() || !images.is_empty() {
-        let message = config.db.insert_message(
-            &config.conversation_id,
-            Role::Assistant,
-            &MessageBody::text(text),
-            Some(ProviderKind::ChatGpt.as_str()),
-            Some(&config.model),
-        )?;
-        if !images.is_empty() {
-            let paths = crate::AppPaths::init()?;
-            let fallback = history.last().map(|m| m.text()).unwrap_or_default();
-            for (prompt, output) in images {
-                let prompt = if prompt.is_empty() {
-                    fallback.clone()
-                } else {
-                    prompt
-                };
-                let saved = crate::tools::chat_artifacts::save_generated_image(
-                    &config.db,
-                    &paths.images,
-                    &prompt,
-                    ProviderKind::ChatGpt,
-                    &config.model,
-                    &output,
-                )?;
-                let title: String = prompt.chars().take(80).collect();
-                config.db.insert_artifact(
-                    &message.id,
-                    crate::db::models::ArtifactKind::Image,
-                    &title,
-                    None,
-                    Some(&saved.file_path),
-                )?;
+    log.finish();
+    save(&reply, &log, &plan, true);
+    let stopped = config.cancel.is_cancelled();
+    if reply.answer().is_empty() && log.steps.is_empty() && images.is_empty() && !stopped {
+        config.db.delete_message(&message_id)?;
+        let synced = stored_messages.last().map(|m| m.id.as_str());
+        config
+            .db
+            .set_codex_thread(&config.conversation_id, &thread_id, synced)?;
+    } else if !images.is_empty() {
+        let paths = crate::AppPaths::init()?;
+        let fallback = history.last().map(|m| m.text()).unwrap_or_default();
+        for (prompt, output) in images {
+            let prompt = if prompt.is_empty() {
+                fallback.clone()
+            } else {
+                prompt
+            };
+            let saved = crate::tools::chat_artifacts::save_generated_image(
+                &config.db,
+                &paths.images,
+                &prompt,
+                ProviderKind::ChatGpt,
+                &config.model,
+                &output,
+            )?;
+            let title: String = prompt.chars().take(80).collect();
+            config.db.insert_artifact(
+                &message_id,
+                crate::db::models::ArtifactKind::Image,
+                &title,
+                None,
+                Some(&saved.file_path),
+            )?;
+        }
+    }
+    match failure.filter(|_| !stopped) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+// ------------------------------------------------------------------ modo ligero
+
+/// Ajuste de Nexo: `on` carga las extensiones del Codex del usuario (skills,
+/// plugins, apps y servidores MCP) en los hilos de Nexo.
+pub const EXTENSIONS_KEY: &str = "codex.extensions";
+
+/// Indicaciones del modo ligero: ir al grano en tareas sencillas.
+const LEAN_INSTRUCTIONS: &str = "Trabaja de forma directa y eficiente. En tareas sencillas, \
+    escribe los archivos de una vez en lugar de investigar de más; no hagas revisiones \
+    visuales, capturas ni bucles de pulido que el usuario no haya pedido. Antes de cada \
+    paso importante, escribe una frase breve sobre lo que vas a hacer.";
+
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".codex")))
+}
+
+/// Servidores MCP declarados en el `config.toml` del usuario.
+fn user_mcp_servers(config: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in config.lines() {
+        let Some(name) = line
+            .trim()
+            .strip_prefix("[mcp_servers.")
+            .and_then(|rest| rest.strip_suffix(']'))
+        else {
+            continue;
+        };
+        let name = match name.strip_prefix('"') {
+            Some(quoted) => match quoted.strip_suffix('"') {
+                Some(inner) if !inner.contains('"') => inner,
+                _ => continue,
+            },
+            // Sin comillas, un punto indica una subtabla (`.env`, `.tools.x`).
+            None if name.contains('.') => continue,
+            None => name,
+        };
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Ajustes del hilo para no cargar las extensiones del Codex del usuario: cada
+/// skill, plugin, app y servidor MCP añade herramientas y contexto a cada
+/// petición y anima al modelo a dar rodeos. Las skills del propio proyecto
+/// (ámbito `repo`) se mantienen.
+async fn lean_overrides(codex: &CodexClient, cwd: &str) -> Vec<(String, Value)> {
+    let mut overrides = vec![
+        ("features.plugins".to_string(), json!(false)),
+        ("features.apps".to_string(), json!(false)),
+        ("skills.bundled.enabled".to_string(), json!(false)),
+    ];
+    if let Some(config) = codex_home().and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok())
+    {
+        for name in user_mcp_servers(&config) {
+            overrides.push((format!("mcp_servers.{name}.enabled"), json!(false)));
+        }
+    }
+    if let Ok(listed) = codex.request("skills/list", json!({ "cwds": [cwd] })).await {
+        let disabled: Vec<Value> = listed
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| entry.get("skills").and_then(Value::as_array).into_iter().flatten())
+            .filter(|skill| skill.get("scope").and_then(Value::as_str) != Some("repo"))
+            .filter_map(|skill| skill.get("path").and_then(Value::as_str))
+            .map(|path| json!({ "path": path, "enabled": false }))
+            .collect();
+        if !disabled.is_empty() {
+            overrides.push(("skills.config".to_string(), Value::Array(disabled)));
+        }
+    }
+    overrides
+}
+
+// ------------------------------------------------------------------ pasos
+
+/// Registro de pasos del turno, en orden de inicio.
+struct StepLog {
+    started: std::time::Instant,
+    steps: Vec<WorkStep>,
+}
+
+impl StepLog {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            steps: Vec::new(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        self.steps.iter().position(|s| s.id.as_deref() == Some(id))
+    }
+
+    /// `item/started`: abre un paso para las acciones (no para el texto).
+    fn start(&mut self, item: &Value) -> bool {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        if self.position(id).is_some() {
+            return false;
+        }
+        let kind = match item_kind(item) {
+            Some(kind) if !matches!(kind, StepKind::Think | StepKind::Note) => kind,
+            _ => return false,
+        };
+        self.steps.push(WorkStep {
+            id: Some(id.to_string()),
+            kind,
+            title: step_title(item).unwrap_or_default(),
+            detail: None,
+            status: StepStatus::Running,
+            started_ms: self.now_ms(),
+            duration_ms: None,
+        });
+        true
+    }
+
+    /// `item/completed`: cierra el paso (o lo crea, para el razonamiento y los
+    /// comentarios del agente, que sólo se conocen al final).
+    fn complete(&mut self, item: &Value) -> bool {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(kind) = item_kind(item) else {
+            return false;
+        };
+        let Some(title) = step_title(item).filter(|t| !t.trim().is_empty()) else {
+            return false;
+        };
+        let now = self.now_ms();
+        let index = match self.position(id) {
+            Some(i) => i,
+            None => {
+                self.steps.push(WorkStep {
+                    id: Some(id.to_string()),
+                    kind,
+                    title: String::new(),
+                    detail: None,
+                    status: StepStatus::Running,
+                    started_ms: now,
+                    duration_ms: None,
+                });
+                self.steps.len() - 1
+            }
+        };
+        let step = &mut self.steps[index];
+        step.title = title;
+        step.detail = step_detail(item);
+        step.status = step_status(item);
+        step.duration_ms = item
+            .get("durationMs")
+            .and_then(Value::as_u64)
+            .or(Some(now.saturating_sub(step.started_ms)));
+        true
+    }
+
+    /// Fin del turno: lo que quedó abierto se da por interrumpido.
+    fn finish(&mut self) {
+        let now = self.now_ms();
+        for step in &mut self.steps {
+            if step.status == StepStatus::Running {
+                step.status = StepStatus::Failed;
+                step.duration_ms = Some(now.saturating_sub(step.started_ms));
             }
         }
     }
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
+}
+
+fn item_kind(item: &Value) -> Option<StepKind> {
+    Some(match item.get("type").and_then(Value::as_str)? {
+        "reasoning" => StepKind::Think,
+        "agentMessage" if item.get("phase").and_then(Value::as_str) == Some("commentary") => {
+            StepKind::Note
+        }
+        "commandExecution" => match item
+            .pointer("/commandActions/0/type")
+            .and_then(Value::as_str)
+        {
+            Some("read") => StepKind::Read,
+            Some("search") => StepKind::Search,
+            Some("listFiles") => StepKind::List,
+            _ => StepKind::Command,
+        },
+        "fileChange" => StepKind::Edit,
+        "webSearch" => StepKind::Web,
+        "mcpToolCall" | "dynamicToolCall" => StepKind::Tool,
+        "imageGeneration" => StepKind::Image,
+        _ => return None,
+    })
+}
+
+/// Primera línea de un texto, sin marcas de Markdown y acortada.
+fn headline(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .trim_matches(|c| c == '*' || c == '#' || c == '_' || c == ' ');
+    let mut out: String = line.chars().take(max).collect();
+    if line.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+fn reasoning_summary(item: &Value) -> String {
+    item.get("summary")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn step_title(item: &Value) -> Option<String> {
+    match item.get("type").and_then(Value::as_str)? {
+        "reasoning" => Some(headline(&reasoning_summary(item), 120)),
+        "agentMessage" => Some(headline(item.get("text").and_then(Value::as_str)?, 160)),
+        "webSearch" => Some(
+            match item.get("query").and_then(Value::as_str).filter(|q| !q.trim().is_empty()) {
+                Some(query) => format!("Buscando en la web: {}", headline(query, 80)),
+                None => "Buscando en la web".into(),
+            },
+        ),
+        "mcpToolCall" => Some(format!(
+            "Usando {} · {}",
+            item.get("server").and_then(Value::as_str).unwrap_or("MCP"),
+            item.get("tool").and_then(Value::as_str).unwrap_or("herramienta")
+        )),
+        _ => describe_item(item).map(|t| t.trim_end_matches('…').to_string()),
+    }
+}
+
+/// Final de un texto largo (las salidas de comandos importan por el final).
+fn tail(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let skipped = lines.len().saturating_sub(max_lines);
+    let mut out = lines[skipped..].join("\n");
+    if out.chars().count() > max_chars {
+        out = out
+            .chars()
+            .rev()
+            .take(max_chars)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+    }
+    if skipped > 0 {
+        out = format!("… ({skipped} líneas antes)\n{out}");
+    }
+    out
+}
+
+fn step_detail(item: &Value) -> Option<String> {
+    let detail = match item.get("type").and_then(Value::as_str)? {
+        "reasoning" => {
+            let summary = reasoning_summary(item);
+            (summary.lines().filter(|l| !l.trim().is_empty()).count() > 1).then_some(summary)?
+        }
+        "agentMessage" => {
+            let text = item.get("text").and_then(Value::as_str)?.trim();
+            (text.chars().count() > 160 || text.lines().count() > 1).then(|| text.to_string())?
+        }
+        "commandExecution" => {
+            let command = item.get("command").and_then(Value::as_str).unwrap_or("");
+            let output = item
+                .get("aggregatedOutput")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut detail = format!("$ {}", command.trim());
+            if let Some(code) = item.get("exitCode").and_then(Value::as_i64)
+                && code != 0
+            {
+                detail.push_str(&format!("\n(código de salida {code})"));
+            }
+            if !output.trim().is_empty() {
+                detail.push('\n');
+                detail.push_str(&tail(output, 40, 4000));
+            }
+            detail
+        }
+        "fileChange" => item
+            .get("changes")
+            .and_then(Value::as_array)?
+            .iter()
+            .map(|change| {
+                let path = change.get("path").and_then(Value::as_str).unwrap_or("?");
+                let diff = change.get("diff").and_then(Value::as_str).unwrap_or("");
+                let added = diff
+                    .lines()
+                    .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                    .count();
+                let removed = diff
+                    .lines()
+                    .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                    .count();
+                format!("{path}  +{added} −{removed}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "mcpToolCall" => {
+            let error = item.pointer("/error/message").and_then(Value::as_str);
+            match error {
+                Some(error) => error.to_string(),
+                None => return None,
+            }
+        }
+        _ => return None,
+    };
+    (!detail.trim().is_empty()).then_some(detail)
+}
+
+fn step_status(item: &Value) -> StepStatus {
+    let status = item.get("status").and_then(Value::as_str).unwrap_or("completed");
+    let exit_failed = item
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
+    let errored = item.get("error").is_some_and(|e| !e.is_null());
+    if matches!(status, "failed" | "declined") || exit_failed || errored {
+        StepStatus::Failed
+    } else {
+        StepStatus::Done
     }
 }
 
@@ -1105,9 +1616,19 @@ fn image_from_item(item: &Value) -> Result<Option<(String, ImageOutput)>, String
 }
 
 /// Pide a Codex una respuesta de texto suelta (p. ej. el resumen al compactar),
-/// en un hilo efímero de sólo lectura y sin comandos.
+/// en un hilo efímero de sólo lectura, sin comandos ni extensiones del usuario.
 pub async fn complete_text(
     model: &str,
+    instructions: &str,
+    prompt: &str,
+) -> Result<(String, TokenUsage), String> {
+    complete_text_with_effort(model, None, instructions, prompt).await
+}
+
+/// Como `complete_text`, con el esfuerzo de razonamiento indicado.
+pub async fn complete_text_with_effort(
+    model: &str,
+    effort: Option<&str>,
     instructions: &str,
     prompt: &str,
 ) -> Result<(String, TokenUsage), String> {
@@ -1116,17 +1637,24 @@ pub async fn complete_text(
         return Err("Conecta tu cuenta de ChatGPT en Ajustes".into());
     }
     let notifications = codex.subscribe();
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    // No necesita skills, plugins ni MCP: sin ellos el contexto base es la mitad.
+    let mut config = json!({});
+    for (key, value) in lean_overrides(&codex, &cwd).await {
+        config[key] = value;
+    }
     let started = codex
         .request(
             "thread/start",
             json!({
                 "model": model,
-                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cwd": cwd,
                 "approvalPolicy": "never",
                 "sandbox": "read-only",
                 "ephemeral": true,
                 "serviceName": crate::APP_NAME,
                 "developerInstructions": instructions,
+                "config": config,
             }),
         )
         .await?;
@@ -1135,15 +1663,14 @@ pub async fn complete_text(
         .and_then(Value::as_str)
         .ok_or("Codex no devolvió el hilo")?
         .to_string();
-    codex
-        .request(
-            "turn/start",
-            json!({
-                "threadId": thread_id,
-                "input": [{ "type": "text", "text": prompt, "text_elements": [] }],
-            }),
-        )
-        .await?;
+    let mut turn = json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": prompt, "text_elements": [] }],
+    });
+    if let Some(effort) = effort {
+        turn["effort"] = Value::String(effort.to_string());
+    }
+    codex.request("turn/start", turn).await?;
 
     let mut answer = String::new();
     let mut usage = TokenUsage::default();
@@ -1241,17 +1768,31 @@ async fn generate_image(request: ImageRequest) -> Result<ImageOutput, String> {
         .and_then(Value::as_str)
         .ok_or("Codex no devolvió el hilo")?
         .to_string();
-    let text = format!(
-        "Genera una imagen {orientation} ({}). Descripción: {}",
-        size.as_str(),
-        request.prompt
-    );
+    let text = if request.references.is_empty() {
+        format!(
+            "Genera una imagen {orientation} ({}). Descripción: {}",
+            size.as_str(),
+            request.prompt
+        )
+    } else {
+        format!(
+            "Genera una imagen {orientation} ({}) a partir de las imágenes adjuntas. Instrucciones: {}",
+            size.as_str(),
+            request.prompt
+        )
+    };
+    let mut input: Vec<Value> = request
+        .references
+        .iter()
+        .map(|r| json!({ "type": "image", "url": data_url(&r.mime_type, &r.base64()) }))
+        .collect();
+    input.push(json!({ "type": "text", "text": text, "text_elements": [] }));
     codex
         .request(
             "turn/start",
             json!({
                 "threadId": thread_id,
-                "input": [{ "type": "text", "text": text, "text_elements": [] }],
+                "input": input,
             }),
         )
         .await?;
@@ -1429,6 +1970,77 @@ impl Reply {
             out.push_str(&segment.text);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    #[test]
+    fn finds_top_level_mcp_servers_only() {
+        let config = r#"
+[mcp_servers.node_repl]
+command = "x"
+[mcp_servers.node_repl.env]
+A = "1"
+[mcp_servers."codebase-memory-mcp"]
+[mcp_servers.codebase-memory-mcp.tools.search_graph]
+[mcp_servers.other]
+"#;
+        assert_eq!(
+            user_mcp_servers(config),
+            vec!["node_repl", "codebase-memory-mcp", "other"]
+        );
+    }
+
+    #[test]
+    fn logs_steps_in_order_with_status() {
+        let mut log = StepLog::new();
+        let read = json!({
+            "type": "commandExecution", "id": "c1", "command": "Get-Content a.txt",
+            "commandActions": [{ "type": "read", "name": "a.txt" }]
+        });
+        assert!(log.start(&read));
+        assert!(!log.start(&read));
+        let reasoning = json!({ "type": "reasoning", "id": "r1", "summary": ["**Planning the page**", "More"] });
+        assert!(!log.start(&reasoning));
+        assert!(log.complete(&reasoning));
+        let mut done = read.clone();
+        done["exitCode"] = json!(1);
+        done["aggregatedOutput"] = json!("boom");
+        done["durationMs"] = json!(1500);
+        assert!(log.complete(&done));
+        let edit = json!({
+            "type": "fileChange", "id": "f1", "status": "completed",
+            "changes": [{ "path": "index.html", "diff": "+a\n+b\n-c" }]
+        });
+        log.start(&edit);
+        log.complete(&edit);
+        log.start(&json!({ "type": "commandExecution", "id": "c2", "command": "npm test" }));
+        log.finish();
+
+        let titles: Vec<&str> = log.steps.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["Leyendo a.txt", "Planning the page", "Editando index.html", "Ejecutando npm test"]
+        );
+        assert_eq!(log.steps[0].status, StepStatus::Failed);
+        assert_eq!(log.steps[0].duration_ms, Some(1500));
+        assert!(log.steps[0].detail.as_deref().unwrap().contains("boom"));
+        assert_eq!(log.steps[1].kind, StepKind::Think);
+        assert_eq!(log.steps[2].detail.as_deref(), Some("index.html  +2 −1"));
+        assert_eq!(log.steps[3].status, StepStatus::Failed);
+
+        let body = MessageBody {
+            text: "Hecho".into(),
+            steps: log.steps.clone(),
+            ..Default::default()
+        };
+        let context = body.context_text();
+        assert!(context.contains("- Editando index.html"));
+        assert!(!context.contains("Planning"));
+        assert!(context.contains("se interrumpió"));
     }
 }
 

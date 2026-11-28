@@ -244,11 +244,53 @@ pub struct ImageRequest {
     /// Opciones propias del modelo elegidas en el Modo Imágenes
     /// (ver `image_options`); vacío = valores por defecto del proveedor.
     pub options: image_options::ImageOptionValues,
+    /// Imágenes de referencia (editar, variar o combinar); vacío = generar desde cero.
+    pub references: Vec<ImageOutput>,
+    /// Máscara PNG para editar sólo una zona (transparente = zona a cambiar).
+    /// Sólo la usa OpenAI y se aplica a la primera referencia.
+    pub mask: Option<Vec<u8>>,
 }
 
 impl ImageRequest {
     pub fn option(&self, key: &str) -> Option<&str> {
         self.options.get(key).map(String::as_str)
+    }
+}
+
+impl ImageOutput {
+    /// Lee una imagen del disco (para usarla como referencia).
+    pub fn from_path(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("No se pudo leer {}: {e}", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let mime_type = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "image/png",
+        };
+        Ok(Self {
+            bytes,
+            mime_type: mime_type.to_string(),
+        })
+    }
+
+    pub fn base64(&self) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(&self.bytes)
+    }
+
+    pub fn extension(&self) -> &'static str {
+        match self.mime_type.as_str() {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "png",
+        }
     }
 }
 
@@ -516,6 +558,27 @@ pub struct PlanItem {
     pub status: PlanStatus,
 }
 
+impl PlanItem {
+    pub fn to_saved(&self) -> crate::db::models::SavedPlanItem {
+        crate::db::models::SavedPlanItem {
+            content: self.content.clone(),
+            status: match self.status {
+                PlanStatus::Pending => "pending",
+                PlanStatus::InProgress => "in_progress",
+                PlanStatus::Completed => "completed",
+            }
+            .into(),
+        }
+    }
+
+    pub fn from_saved(saved: &crate::db::models::SavedPlanItem) -> Self {
+        Self {
+            content: saved.content.clone(),
+            status: PlanStatus::parse(&saved.status),
+        }
+    }
+}
+
 /// Frase corta con lo que hace una llamada a herramienta («Leyendo src/main.rs»).
 pub fn describe_call(call: &ToolCall) -> String {
     let arg = |name: &str| {
@@ -543,6 +606,11 @@ pub fn describe_call(call: &ToolCall) -> String {
         }
         "run_command" => format!("Ejecutando {}", arg("command").unwrap_or_default()),
         "update_todos" => "Actualizando la lista de tareas".into(),
+        "find_symbol" => format!("Buscando la definición de {}", arg("name").unwrap_or_default()),
+        "web_fetch" => format!("Leyendo {}", arg("url").unwrap_or_default()),
+        "diagnostics" => "Comprobando errores del proyecto".into(),
+        "present_plan" => "Presentando el plan".into(),
+        "explore" => format!("Subagente: {}", arg("task").unwrap_or_default()),
         "generate_image" => "Generando una imagen".into(),
         "render_native_chart" => "Creando un gráfico".into(),
         other => format!("Usando {other}"),
@@ -559,16 +627,19 @@ pub enum PermissionMode {
     Auto,
     /// No pregunta nada.
     Full,
+    /// Sólo lee y propone un plan; edita cuando el usuario lo aprueba.
+    Plan,
 }
 
 impl PermissionMode {
-    pub const ALL: [PermissionMode; 3] = [Self::Ask, Self::Auto, Self::Full];
+    pub const ALL: [PermissionMode; 4] = [Self::Plan, Self::Ask, Self::Auto, Self::Full];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
             Self::Auto => "auto",
             Self::Full => "full",
+            Self::Plan => "plan",
         }
     }
 
@@ -576,6 +647,7 @@ impl PermissionMode {
         match value {
             "auto" => Self::Auto,
             "full" => Self::Full,
+            "plan" => Self::Plan,
             _ => Self::Ask,
         }
     }
@@ -585,6 +657,7 @@ impl PermissionMode {
             Self::Ask => "Preguntar",
             Self::Auto => "Supervisado",
             Self::Full => "Libre",
+            Self::Plan => "Plan",
         }
     }
 
@@ -593,6 +666,7 @@ impl PermissionMode {
             Self::Ask => "Pide permiso para cada cambio y cada comando",
             Self::Auto => "Edita y ejecuta lo seguro; pregunta por lo importante",
             Self::Full => "No pregunta nada. Úsalo sólo en proyectos de confianza",
+            Self::Plan => "Sólo investiga y propone un plan; edita cuando lo apruebas",
         }
     }
 }
@@ -611,14 +685,16 @@ pub enum ApprovalKind {
         /// Llamada a herramienta que originó el comando (si la hay).
         call_id: Option<String>,
     },
+    /// Plan propuesto en el modo Plan (Markdown).
+    Plan { plan: String, call_id: Option<String> },
 }
 
 impl ApprovalKind {
     pub fn call_id(&self) -> Option<&str> {
         match self {
-            ApprovalKind::Edit { call_id, .. } | ApprovalKind::Command { call_id, .. } => {
-                call_id.as_deref()
-            }
+            ApprovalKind::Edit { call_id, .. }
+            | ApprovalKind::Command { call_id, .. }
+            | ApprovalKind::Plan { call_id, .. } => call_id.as_deref(),
         }
     }
 }
@@ -628,6 +704,12 @@ impl ApprovalKind {
 pub struct ApprovalRequest {
     pub kind: ApprovalKind,
     responder: Arc<std::sync::Mutex<Option<futures::channel::oneshot::Sender<bool>>>>,
+    /// Ediciones: se pueden aceptar bloques sueltos del diff.
+    pub partial: bool,
+    /// Bloques del diff aceptados (`None` = todos).
+    hunks: Arc<std::sync::Mutex<Option<Vec<bool>>>>,
+    /// Comandos: el usuario eligió «Permitir siempre».
+    always: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ApprovalRequest {
@@ -637,15 +719,45 @@ impl ApprovalRequest {
             Self {
                 kind,
                 responder: Arc::new(std::sync::Mutex::new(Some(tx))),
+                partial: false,
+                hunks: Arc::default(),
+                always: Arc::default(),
             },
             rx,
         )
+    }
+
+    /// Permite aprobar sólo algunos bloques del diff.
+    pub fn with_partial(mut self) -> Self {
+        self.partial = true;
+        self
     }
 
     pub fn respond(&self, approved: bool) {
         if let Some(tx) = self.responder.lock().unwrap().take() {
             let _ = tx.send(approved);
         }
+    }
+
+    /// Aprueba sólo los bloques marcados (en el orden del diff).
+    pub fn respond_hunks(&self, accepted: Vec<bool>) {
+        let any = accepted.iter().any(|a| *a);
+        *self.hunks.lock().unwrap() = Some(accepted);
+        self.respond(any);
+    }
+
+    /// Aprueba el comando y recuerda la regla para el proyecto.
+    pub fn respond_always(&self) {
+        self.always.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.respond(true);
+    }
+
+    pub fn accepted_hunks(&self) -> Option<Vec<bool>> {
+        self.hunks.lock().unwrap().clone()
+    }
+
+    pub fn always(&self) -> bool {
+        self.always.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -670,6 +782,23 @@ pub enum AgentEvent {
         command: String,
         output: String,
     },
+    /// Comando del Modo Código que empieza a ejecutarse (`id` = llamada).
+    CommandStarted {
+        id: String,
+        command: String,
+    },
+    /// Fragmento de salida en vivo de un comando.
+    CommandChunk {
+        id: String,
+        text: String,
+    },
+    /// El comando terminó: salida completa (con el código de salida).
+    CommandFinished {
+        id: String,
+        output: String,
+    },
+    /// El agente cambió el modo de permisos (plan aprobado).
+    PermissionChanged(PermissionMode),
     Error(String),
     /// La conversación se compactó (hay un resumen nuevo).
     Compacted,
@@ -677,6 +806,11 @@ pub enum AgentEvent {
     Activity(Option<String>),
     /// Lista de tareas del agente (update_todos o el plan de Codex).
     Plan(Vec<PlanItem>),
+    /// Pasos del agente hasta ahora (Codex) y el mensaje donde se guardan.
+    Steps {
+        message_id: String,
+        steps: Vec<crate::db::models::WorkStep>,
+    },
     Finished,
 }
 
@@ -705,7 +839,39 @@ pub struct AgentConfig {
     pub mode: crate::db::models::ConversationMode,
     /// Ventana de contexto del modelo; con valor, se autocompacta al pasar del 75 %.
     pub context_window: Option<usize>,
+    /// Se activa cuando el usuario detiene la respuesta.
+    pub cancel: Cancel,
 }
+
+/// Señal para detener un turno en curso. Se puede clonar y esperar desde
+/// cualquier tarea; una vez activada queda activada.
+#[derive(Clone)]
+pub struct Cancel(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Default for Cancel {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::watch::Sender::new(false)))
+    }
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Termina cuando se detiene el turno (al momento si ya lo estaba).
+    pub async fn cancelled(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(|stopped| *stopped).await;
+    }
+}
+
+/// Texto que reciben como resultado las herramientas que no llegaron a terminar.
+pub(crate) const STOPPED_TOOL_RESULT: &str = "[Detenido por el usuario antes de terminar]";
 
 /// Convierte un mensaje guardado (con sus adjuntos) al formato normalizado.
 pub(crate) fn message_to_chat(
@@ -714,8 +880,9 @@ pub(crate) fn message_to_chat(
     supports_vision: bool,
 ) -> ChatMessage {
     let mut parts = Vec::new();
-    if !message.body.text.is_empty() {
-        parts.push(ContentPart::Text(message.body.text.clone()));
+    let text = message.body.context_text();
+    if !text.is_empty() {
+        parts.push(ContentPart::Text(text));
     }
     for attachment in attachments.iter().filter(|a| a.message_id == message.id) {
         parts.push(crate::workspace::attachments::to_content_part(
@@ -879,7 +1046,19 @@ pub async fn run_agent(
         let mut text = String::new();
         let mut calls = Vec::new();
         let mut error = None;
-        while let Some(event) = stream.next().await {
+        let mut stopped = false;
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = config.cancel.cancelled() => {
+                    stopped = true;
+                    break;
+                }
+                event = stream.next() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             match event {
                 StreamEvent::TextDelta(delta) => {
                     if text.is_empty() {
@@ -905,11 +1084,18 @@ pub async fn run_agent(
             }
         }
 
+        drop(stream);
+        // Al detener a mitad, las llamadas a medio recibir se descartan y el
+        // texto recibido se guarda marcado como detenido.
+        if stopped {
+            calls.clear();
+        }
         let mut assistant_id = None;
-        if !text.is_empty() || !calls.is_empty() {
+        if !text.is_empty() || !calls.is_empty() || stopped {
             let body = MessageBody {
                 text,
                 tool_calls: calls.clone(),
+                stopped,
                 ..Default::default()
             };
             match config.db.insert_message(
@@ -934,12 +1120,20 @@ pub async fn run_agent(
         };
 
         for call in calls {
-            let _ = events
-                .send(AgentEvent::Activity(Some(describe_call(&call))))
-                .await;
-            let result = executor
-                .execute(call.clone(), assistant_id.clone(), events.clone())
-                .await;
+            // Cada llamada necesita su resultado en el historial; las que no
+            // llegan a ejecutarse se cierran como detenidas.
+            let result = if config.cancel.is_cancelled() {
+                STOPPED_TOOL_RESULT.to_string()
+            } else {
+                let _ = events
+                    .send(AgentEvent::Activity(Some(describe_call(&call))))
+                    .await;
+                tokio::select! {
+                    biased;
+                    _ = config.cancel.cancelled() => STOPPED_TOOL_RESULT.to_string(),
+                    result = executor.execute(call.clone(), assistant_id.clone(), events.clone()) => result,
+                }
+            };
             let body = MessageBody {
                 text: result,
                 tool_call_id: Some(call.id.clone()),
@@ -956,6 +1150,9 @@ pub async fn run_agent(
                 let _ = events.send(AgentEvent::Error(e)).await;
             }
             let _ = events.send(AgentEvent::Reload).await;
+        }
+        if config.cancel.is_cancelled() {
+            break;
         }
     }
     let _ = events.send(AgentEvent::Finished).await;

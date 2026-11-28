@@ -155,6 +155,24 @@ impl LlmProvider for GeminiProvider {
             if let Some(size) = request.option("image_size") {
                 image_config["imageSize"] = Value::String(size.to_string());
             }
+            // Las imágenes de referencia van delante del texto, en la misma petición.
+            let mut parts: Vec<Value> = request
+                .references
+                .iter()
+                .map(|r| json!({ "inlineData": { "mimeType": r.mime_type, "data": r.base64() } }))
+                .collect();
+            parts.push(json!({ "text": request.prompt }));
+            let mut generation = json!({
+                "responseModalities": ["IMAGE"],
+                "imageConfig": image_config
+            });
+            if let Some(seed) = request.option("seed").and_then(|s| s.trim().parse::<i64>().ok()) {
+                generation["seed"] = json!(seed);
+            }
+            let body = json!({
+                "contents": [{ "parts": parts }],
+                "generationConfig": generation
+            });
             let value = send_json(
                 http()
                     .post(format!(
@@ -162,13 +180,7 @@ impl LlmProvider for GeminiProvider {
                         request.model
                     ))
                     .header("x-goog-api-key", &api_key)
-                    .json(&json!({
-                        "contents": [{ "parts": [{ "text": request.prompt }] }],
-                        "generationConfig": {
-                            "responseModalities": ["IMAGE"],
-                            "imageConfig": image_config
-                        }
-                    })),
+                    .json(&body),
             )
             .await?;
             let parts = value

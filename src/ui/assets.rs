@@ -164,6 +164,46 @@ const ICONS: &[(&str, &[u8])] = &[
     ),
     ("icons/x.svg", include_bytes!("../../assets/icons/x.svg")),
     (
+        "icons/star.svg",
+        include_bytes!("../../assets/icons/star.svg"),
+    ),
+    (
+        "icons/star-fill.svg",
+        include_bytes!("../../assets/icons/star-fill.svg"),
+    ),
+    (
+        "icons/caret-left.svg",
+        include_bytes!("../../assets/icons/caret-left.svg"),
+    ),
+    (
+        "icons/caret-right.svg",
+        include_bytes!("../../assets/icons/caret-right.svg"),
+    ),
+    (
+        "icons/arrows-out.svg",
+        include_bytes!("../../assets/icons/arrows-out.svg"),
+    ),
+    (
+        "icons/shuffle.svg",
+        include_bytes!("../../assets/icons/shuffle.svg"),
+    ),
+    (
+        "icons/magic-wand.svg",
+        include_bytes!("../../assets/icons/magic-wand.svg"),
+    ),
+    (
+        "icons/stop.svg",
+        include_bytes!("../../assets/icons/stop.svg"),
+    ),
+    (
+        "icons/paint-brush.svg",
+        include_bytes!("../../assets/icons/paint-brush.svg"),
+    ),
+    (
+        "icons/arrow-square-out.svg",
+        include_bytes!("../../assets/icons/arrow-square-out.svg"),
+    ),
+    (
         "icons/pencil.svg",
         include_bytes!("../../assets/icons/pencil.svg"),
     ),

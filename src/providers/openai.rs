@@ -63,12 +63,12 @@ impl LlmProvider for OpenAiProvider {
                 },
                 None => request.size.as_str(),
             };
-            let mut body = json!({
-                "model": request.model,
-                "prompt": request.prompt,
-                "size": size,
-            });
             // Sólo se envían los parámetros que el modelo admite (ver `image_options`).
+            let mut params: Vec<(&str, String)> = vec![
+                ("model", request.model.clone()),
+                ("prompt", request.prompt.clone()),
+                ("size", size.to_string()),
+            ];
             for key in [
                 "quality",
                 "style",
@@ -77,16 +77,24 @@ impl LlmProvider for OpenAiProvider {
                 "moderation",
             ] {
                 if let Some(value) = request.option(key) {
-                    body[key] = Value::String(value.to_string());
+                    params.push((key, value.to_string()));
                 }
             }
-            let value = send_json(
-                http()
-                    .post(format!("{BASE_URL}/images/generations"))
-                    .bearer_auth(&api_key)
-                    .json(&body),
-            )
-            .await?;
+            let value = if request.references.is_empty() {
+                let mut body = json!({});
+                for (key, value) in params {
+                    body[key] = Value::String(value);
+                }
+                send_json(
+                    http()
+                        .post(format!("{BASE_URL}/images/generations"))
+                        .bearer_auth(&api_key)
+                        .json(&body),
+                )
+                .await?
+            } else {
+                edit_image(&api_key, &request, params).await?
+            };
             let image = value
                 .pointer("/data/0")
                 .ok_or("La respuesta no contiene imágenes")?;
@@ -156,6 +164,53 @@ impl LlmProvider for OpenAiProvider {
             Ok(entries.into_iter().map(|(_, m)| m).collect())
         })
     }
+}
+
+/// Edición con imágenes de referencia (`/v1/images/edits`, multipart). Los
+/// modelos GPT Image aceptan varias imágenes; DALL·E 2, una y cuadrada.
+async fn edit_image(
+    api_key: &str,
+    request: &ImageRequest,
+    params: Vec<(&str, String)>,
+) -> Result<Value, String> {
+    use reqwest::multipart::{Form, Part};
+    if request.model.starts_with("dall-e-3") {
+        return Err("DALL·E 3 no admite imágenes de referencia; usa un modelo GPT Image".into());
+    }
+    let multiple = !request.model.starts_with("dall-e-2");
+    let mut form = Form::new();
+    for (key, value) in params {
+        // La edición no admite `style` ni `moderation`.
+        if key != "style" && key != "moderation" {
+            form = form.text(key.to_string(), value);
+        }
+    }
+    let references = if multiple {
+        &request.references[..]
+    } else {
+        &request.references[..1]
+    };
+    for (i, reference) in references.iter().enumerate() {
+        let part = Part::bytes(reference.bytes.clone())
+            .file_name(format!("referencia-{i}.{}", reference.extension()))
+            .mime_str(&reference.mime_type)
+            .map_err(|e| e.to_string())?;
+        form = form.part(if multiple { "image[]" } else { "image" }, part);
+    }
+    if let Some(mask) = &request.mask {
+        let part = Part::bytes(mask.clone())
+            .file_name("mascara.png")
+            .mime_str("image/png")
+            .map_err(|e| e.to_string())?;
+        form = form.part("mask", part);
+    }
+    send_json(
+        http()
+            .post(format!("{BASE_URL}/images/edits"))
+            .bearer_auth(api_key)
+            .multipart(form),
+    )
+    .await
 }
 
 pub(crate) async fn download_image(url: &str) -> Result<ImageOutput, String> {

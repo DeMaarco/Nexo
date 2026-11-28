@@ -30,6 +30,15 @@ pub fn image_parameters(model: &str) -> Option<Vec<String>> {
     image_params_cache().lock().ok()?.get(model).cloned()
 }
 
+/// Si el modelo acepta imágenes de entrada (referencias). Sin datos se asume que sí.
+pub fn accepts_image_input(model: &str) -> bool {
+    model_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(model).map(|c| c.supports_vision))
+        .unwrap_or(true)
+}
+
 fn has(list: &Value, item: &str) -> bool {
     list.as_array()
         .is_some_and(|items| items.iter().any(|v| v.as_str() == Some(item)))
@@ -176,6 +185,9 @@ impl LlmProvider for OpenRouterProvider {
     ) -> BoxFuture<'static, Result<ImageOutput, String>> {
         let api_key = self.api_key.clone();
         Box::pin(async move {
+            if !request.references.is_empty() {
+                return edit_with_chat(&api_key, &request).await;
+            }
             let mut body = json!({ "model": request.model, "prompt": request.prompt });
             for key in [
                 "aspect_ratio",
@@ -228,5 +240,40 @@ impl LlmProvider for OpenRouterProvider {
             send_json(http().get(format!("{BASE_URL}/key")).bearer_auth(&api_key)).await?;
             refresh_model_cache().await
         })
+    }
+}
+
+/// Con imágenes de referencia se usa Chat Completions con salida de imagen
+/// (`modalities`), que admite imágenes de entrada en el mensaje.
+async fn edit_with_chat(api_key: &str, request: &ImageRequest) -> Result<ImageOutput, String> {
+    let mut content: Vec<Value> = request
+        .references
+        .iter()
+        .map(|r| json!({ "type": "image_url", "image_url": { "url": data_url(&r.mime_type, &r.base64()) } }))
+        .collect();
+    content.push(json!({ "type": "text", "text": request.prompt }));
+    let mut body = json!({
+        "model": request.model,
+        "messages": [{ "role": "user", "content": content }],
+        "modalities": ["image", "text"],
+    });
+    if let Some(ratio) = request.option("aspect_ratio").filter(|r| *r != "auto") {
+        body["image_config"] = json!({ "aspect_ratio": ratio });
+    }
+    let mut builder = http()
+        .post(format!("{BASE_URL}/chat/completions"))
+        .bearer_auth(api_key)
+        .json(&body);
+    for (name, value) in OpenRouterProvider::headers() {
+        builder = builder.header(name, value);
+    }
+    let value = send_json(builder).await?;
+    let url = value
+        .pointer("/choices/0/message/images/0/image_url/url")
+        .and_then(Value::as_str)
+        .ok_or("El modelo no devolvió ninguna imagen")?;
+    match decode_data_url(url) {
+        Some(output) => Ok(output),
+        None => openai::download_image(url).await,
     }
 }

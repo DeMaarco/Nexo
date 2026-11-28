@@ -1,31 +1,52 @@
-//! Harness del Modo Código: explorar (list_files, search_files, read_file),
-//! cambiar archivos (edit_file, write_file), ejecutar comandos (run_command) y
+//! Harness del Modo Código: explorar (list_files, search_files, read_file,
+//! find_symbol, web_fetch, explore), cambiar archivos (edit_file, write_file),
+//! ejecutar y comprobar (run_command, diagnostics), planificar (present_plan) y
 //! organizar el trabajo (update_todos). Según el modo de permisos, las
 //! ediciones y los comandos piden aprobación explícita del usuario en la UI.
+//!
+//! Cada escritura deja un checkpoint (ver `workspace::checkpoints`) para poder
+//! revertirla, y los comandos envían su salida en vivo a la terminal de Nexo.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use similar::{ChangeTag, TextDiff};
+use similar::{ChangeTag, DiffTag, TextDiff};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::providers::{
     AgentEvent, ApprovalKind, ApprovalRequest, DiffLine, PermissionMode, PlanItem, PlanStatus,
     ToolCall, ToolExecutor, ToolSpec,
 };
+use crate::tools::explore::ModelAccess;
+use crate::workspace::checkpoints;
 use crate::workspace::fs_guard::FsGuard;
 
 const DEFAULT_COMMAND_TIMEOUT: u64 = 60;
-const MAX_COMMAND_TIMEOUT: u64 = 300;
+const MAX_COMMAND_TIMEOUT: u64 = 600;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_SEARCH_RESULTS: usize = 200;
 const MAX_READ_LINES: usize = 2000;
 const MAX_READ_FILES: usize = 10;
 const MAX_OUTPUT_CHARS: usize = 20_000;
+/// Lo que se guarda de la salida de un comando (lo demás sólo se ve en vivo).
+const MAX_CAPTURE_BYTES: usize = 400_000;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INSTRUCTIONS_CHARS: usize = 16_000;
+const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DIAGNOSTICS: usize = 100;
+
+/// Archivos de instrucciones del proyecto, por orden de preferencia.
+pub const INSTRUCTION_FILES: [&str; 4] = [
+    "AGENTS.md",
+    "NEXO.md",
+    "CLAUDE.md",
+    ".github/copilot-instructions.md",
+];
 
 pub fn tool_specs() -> Vec<ToolSpec> {
     vec![
@@ -53,6 +74,18 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                     "case_sensitive": { "type": "boolean" }
                 },
                 "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "find_symbol",
+            description: "Encuentra dónde se define un símbolo (función, struct, clase, tipo, constante…) sin leer archivos enteros. Devuelve 'ruta:línea: definición'.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Nombre exacto del símbolo, p. ej. 'render_tree'." },
+                    "glob": { "type": "string", "description": "Filtro opcional de archivos, p. ej. 'src/**/*.rs'." }
+                },
+                "required": ["name"]
             }),
         },
         ToolSpec {
@@ -103,9 +136,47 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "timeout_secs": { "type": "number", "description": "Límite en segundos (60 por defecto, máximo 300)." }
+                    "timeout_secs": { "type": "number", "description": "Límite en segundos (60 por defecto, máximo 600)." }
                 },
                 "required": ["command"]
+            }),
+        },
+        ToolSpec {
+            name: "diagnostics",
+            description: "Compila o comprueba los tipos del proyecto (cargo check, tsc --noEmit o go vet según el proyecto) y devuelve los errores y avisos ya resumidos como 'ruta:línea:columna mensaje'. Úsalo tras editar para verificar.",
+            parameters: json!({ "type": "object", "properties": {} }),
+        },
+        ToolSpec {
+            name: "web_fetch",
+            description: "Descarga una página web (http/https) y devuelve su texto, p. ej. documentación de una librería. Sólo lectura.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolSpec {
+            name: "explore",
+            description: "Lanza un subagente de sólo lectura con su propio contexto para investigar algo amplio del proyecto (p. ej. 'cómo fluye la autenticación' o 'dónde se usa X') y devuelve un informe breve con rutas y líneas. Úsalo en repos grandes para no llenar tu contexto con muchas lecturas.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Qué debe averiguar el subagente, con todo el contexto que necesite." }
+                },
+                "required": ["task"]
+            }),
+        },
+        ToolSpec {
+            name: "present_plan",
+            description: "Modo plan: presenta al usuario el plan de cambios (Markdown: qué archivos y qué harás en cada uno). Si lo aprueba, podrás editar y ejecutar comandos; si no, pregunta qué cambiar.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "plan": { "type": "string" }
+                },
+                "required": ["plan"]
             }),
         },
         ToolSpec {
@@ -149,18 +220,81 @@ pub fn parse_todos(arguments: &Value) -> Vec<PlanItem> {
         .collect()
 }
 
-/// Ejecutor de herramientas del Modo Código, limitado a una carpeta.
+/// Instrucciones del proyecto: el primer archivo de `INSTRUCTION_FILES` que exista.
+pub fn load_instructions(root: &Path) -> Option<(String, String)> {
+    INSTRUCTION_FILES.iter().find_map(|name| {
+        let text = std::fs::read_to_string(root.join(name)).ok()?;
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let mut text: String = text.chars().take(MAX_INSTRUCTIONS_CHARS).collect();
+        if text.len() < text.trim().len() {
+            text.push_str("\n[… truncado …]");
+        }
+        Some((name.to_string(), text))
+    })
+}
+
+fn allow_key(root: &Path) -> String {
+    format!("code.allow:{}", root.to_string_lossy())
+}
+
+/// Reglas «Permitir siempre» guardadas para un proyecto.
+pub fn allow_rules(db: &crate::db::Db, root: &Path) -> Vec<String> {
+    db.setting(&allow_key(root))
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_allow_rules(db: &crate::db::Db, root: &Path, rules: &[String]) {
+    if let Ok(json) = serde_json::to_string(rules) {
+        let _ = db.set_setting(&allow_key(root), &json);
+    }
+}
+
+/// Opciones con las que se crea el ejecutor de un turno.
+pub struct CodeOptions {
+    pub permissions: PermissionMode,
+    /// Reglas «Permitir siempre» del proyecto (p. ej. «cargo run»).
+    pub allow_rules: Vec<String>,
+    /// Modelo para el subagente (`None` = sin subagente).
+    pub access: Option<ModelAccess>,
+}
+
+/// Ejecutor de herramientas del Modo Código, limitado a una carpeta. Se crea
+/// uno por mensaje del usuario: su `turn` agrupa los checkpoints del turno.
 pub struct CodeToolExecutor {
     guard: Arc<FsGuard>,
-    permissions: PermissionMode,
+    mode: Arc<Mutex<PermissionMode>>,
+    turn: String,
+    instructions: Option<(String, String)>,
+    allow: Arc<Mutex<Vec<String>>>,
+    access: Option<ModelAccess>,
 }
 
 impl CodeToolExecutor {
-    pub fn new(root: &Path, permissions: PermissionMode) -> Result<Arc<dyn ToolExecutor>, String> {
+    pub fn new(root: &Path, options: CodeOptions) -> Result<Arc<dyn ToolExecutor>, String> {
+        let guard = FsGuard::new(root)?;
+        let instructions = load_instructions(guard.root());
         Ok(Arc::new(Self {
-            guard: Arc::new(FsGuard::new(root)?),
-            permissions,
+            guard: Arc::new(guard),
+            mode: Arc::new(Mutex::new(options.permissions)),
+            turn: uuid::Uuid::new_v4().to_string(),
+            instructions,
+            allow: Arc::new(Mutex::new(options.allow_rules)),
+            access: options.access,
         }))
+    }
+
+    fn mode(&self) -> PermissionMode {
+        *self.mode.lock().unwrap()
+    }
+
+    fn has_subagent(&self) -> bool {
+        self.access
+            .as_ref()
+            .is_some_and(|a| a.provider != crate::db::models::ProviderKind::ChatGpt)
     }
 }
 
@@ -169,7 +303,7 @@ fn permissions_note(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Ask => {
             "Cada cambio de archivos y cada comando necesitan la aprobación del usuario en Nexo; \
-             el usuario verá un diff y decidirá si aplicarlo."
+             el usuario verá un diff y decidirá si aplicarlo (puede aceptar sólo algunos bloques)."
         }
         PermissionMode::Auto => {
             "Los cambios de archivos dentro del proyecto se aplican directamente. Los comandos \
@@ -179,6 +313,12 @@ fn permissions_note(mode: PermissionMode) -> &'static str {
         PermissionMode::Full => {
             "Los cambios de archivos y los comandos se aplican directamente, sin pedir \
              aprobación. Actúa con cuidado: no borres ni sobrescribas nada que no se te haya pedido."
+        }
+        PermissionMode::Plan => {
+            "Estás en MODO PLAN: todavía no puedes modificar archivos ni ejecutar comandos que \
+             cambien algo. Investiga con las herramientas de lectura y, cuando entiendas la tarea, \
+             llama a present_plan con un plan concreto (archivos y cambios). Si el usuario lo \
+             aprueba, sigue el plan: entonces ya podrás editar y ejecutar comandos."
         }
     }
 }
@@ -196,19 +336,26 @@ fn first_word(segment: &str) -> (String, Vec<String>) {
     (head, words.collect())
 }
 
+/// Redirecciones, subexpresiones y bloques de script pueden ocultar cualquier cosa.
+fn has_hidden_parts(command: &str) -> bool {
+    ['>', '`', '{', '}'].iter().any(|c| command.contains(*c)) || command.contains("$(")
+}
+
+fn segments(command: &str) -> impl Iterator<Item = &str> {
+    command
+        .split(['\n', ';', '|', '&'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Modo Auto: comandos que no cambian nada fuera de lo esperable (leer, buscar,
 /// compilar, pasar tests). Cualquier otra cosa se pregunta.
 pub fn is_safe_command(command: &str) -> bool {
-    // Redirecciones, subexpresiones y bloques de script pueden ocultar cualquier cosa.
-    if ['>', '`', '{', '}'].iter().any(|c| command.contains(*c)) || command.contains("$(") {
+    if has_hidden_parts(command) {
         return false;
     }
-    let segments = command
-        .split(['\n', ';', '|', '&'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let mut any = false;
-    for segment in segments {
+    for segment in segments(command) {
         any = true;
         let (head, args) = first_word(segment);
         let sub = args.first().map(String::as_str).unwrap_or("");
@@ -235,6 +382,7 @@ pub fn is_safe_command(command: &str) -> bool {
             "npm" | "pnpm" | "yarn" | "bun" => {
                 matches!(sub, "test" | "ls" | "list" | "outdated") || version_only
             }
+            "npx" => sub == "tsc" && args.iter().any(|a| a == "--noemit"),
             "go" => matches!(sub, "build" | "test" | "vet" | "version" | "list"),
             "dotnet" => matches!(sub, "build" | "test" | "--version" | "--info"),
             "python" | "python3" | "py" | "node" | "rustc" | "java" | "deno" => version_only,
@@ -245,6 +393,55 @@ pub fn is_safe_command(command: &str) -> bool {
         }
     }
     any
+}
+
+/// Regla «Permitir siempre» de un comando: programa y subcomando («cargo run»,
+/// «npm install»). Sólo para comandos de un único tramo sin partes ocultas.
+pub fn command_rule(command: &str) -> Option<String> {
+    let command = unwrap_shell(command);
+    let command = command.as_str();
+    if has_hidden_parts(command) || segments(command).count() != 1 {
+        return None;
+    }
+    let (head, args) = first_word(command);
+    if head.is_empty() {
+        return None;
+    }
+    Some(match args.first().filter(|a| !a.starts_with('-')) {
+        Some(sub) => format!("{head} {sub}"),
+        None => head,
+    })
+}
+
+/// Codex envuelve los comandos en la shell («pwsh.exe -Command 'git status'»):
+/// la regla se saca del comando de dentro, nunca de la shell.
+pub fn unwrap_shell(command: &str) -> String {
+    let (head, _) = first_word(command);
+    if !matches!(
+        head.as_str(),
+        "pwsh" | "powershell" | "cmd" | "bash" | "sh" | "zsh"
+    ) {
+        return command.to_string();
+    }
+    let lower = command.to_lowercase();
+    let flag = [" -command ", " -c ", " /c ", " -lc "]
+        .iter()
+        .filter_map(|f| lower.find(f).map(|at| at + f.len()))
+        .min();
+    match flag {
+        Some(at) => command[at..]
+            .trim()
+            .trim_matches(['\'', '"'])
+            .trim()
+            .to_string(),
+        // Una shell sin comando concreto no se puede permitir «siempre».
+        None => format!("{command} {{shell}}"),
+    }
+}
+
+/// ¿Alguna regla guardada permite este comando sin preguntar?
+pub fn is_allowed(rules: &[String], command: &str) -> bool {
+    command_rule(command).is_some_and(|rule| rules.iter().any(|r| *r == rule))
 }
 
 fn arg_str<'a>(call: &'a ToolCall, name: &str) -> Option<&'a str> {
@@ -267,39 +464,91 @@ fn truncate(text: String, max: usize) -> String {
     out
 }
 
+/// Contexto de una llamada a herramienta.
+struct Ctx<'a> {
+    guard: &'a FsGuard,
+    call: &'a ToolCall,
+    mode: &'a Arc<Mutex<PermissionMode>>,
+    turn: &'a str,
+    allow: &'a Arc<Mutex<Vec<String>>>,
+    events: &'a async_channel::Sender<AgentEvent>,
+}
+
+impl Ctx<'_> {
+    fn mode(&self) -> PermissionMode {
+        *self.mode.lock().unwrap()
+    }
+}
+
 impl ToolExecutor for CodeToolExecutor {
     fn system_prompt(&self) -> String {
-        format!(
+        let mode = self.mode();
+        let mut prompt = format!(
             "Eres un asistente de programación que trabaja en la carpeta local '{}'. Responde en el idioma del usuario.\n\
              \n\
              Forma de trabajar:\n\
-             - Entiende antes de cambiar: list_files (con `pattern` para filtrar), search_files y read_file. \
+             - Entiende antes de cambiar: list_files (con `pattern` para filtrar), search_files, find_symbol y read_file. \
              Lee varios archivos de una vez con `paths` y pide en la misma respuesta las herramientas que no dependan entre sí.\n\
              - En tareas de varios pasos, crea una lista con update_todos al empezar y actualízala al completar cada paso.\n\
              - Para modificar archivos usa edit_file con el texto exacto que quieres sustituir; write_file sólo para archivos nuevos o reescrituras completas.\n\
-             - Comprueba el resultado: compila o pasa los tests con run_command cuando tenga sentido, y corrige lo que falle.\n\
+             - Comprueba el resultado: usa diagnostics para ver errores de compilación o tipos, run_command para tests, y corrige lo que falle.\n\
+             - Si necesitas documentación externa, usa web_fetch.\n\
              - Haz sólo lo que se pide; si algo es ambiguo, pregunta antes de hacer cambios grandes.\n\
              - Al terminar, resume en pocas líneas qué cambiaste y cómo lo comprobaste.\n\
-             \n\
-             {} Todas las rutas son relativas a la raíz del proyecto.",
+             - El usuario puede citar archivos como @ruta/al/archivo: léelos con read_file.\n",
             self.guard.root().display(),
-            permissions_note(self.permissions),
-        )
+        );
+        if self.has_subagent() {
+            prompt.push_str(
+                "- Para investigaciones amplias en proyectos grandes, delega en explore: \
+                 devuelve un informe sin llenar tu contexto.\n",
+            );
+        }
+        prompt.push_str(&format!(
+            "\n{} Todas las rutas son relativas a la raíz del proyecto.",
+            permissions_note(mode)
+        ));
+        if let Some((name, text)) = &self.instructions {
+            prompt.push_str(&format!(
+                "\n\nInstrucciones del proyecto ({name}); síguelas:\n{text}"
+            ));
+        }
+        prompt
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
+        let plan = self.mode() == PermissionMode::Plan;
+        let subagent = self.has_subagent();
         tool_specs()
+            .into_iter()
+            .filter(|t| match t.name {
+                "present_plan" => plan,
+                "explore" => subagent,
+                _ => true,
+            })
+            .collect()
     }
 
     fn codex_settings(&self) -> crate::providers::codex::CodexTurnSettings {
+        let mode = self.mode();
+        let mut instructions = format!(
+            "Responde en el idioma del usuario. En tareas de varios pasos, mantén un plan \
+             actualizado. {}",
+            if mode == PermissionMode::Plan {
+                "Estás en modo plan: no modifiques archivos. Investiga y responde con un plan \
+                 concreto para que el usuario lo apruebe; lo ejecutarás cuando cambie de modo."
+            } else {
+                permissions_note(mode)
+            }
+        );
+        // Codex ya lee AGENTS.md por su cuenta; los demás archivos se le pasan.
+        if let Some((name, text)) = self.instructions.as_ref().filter(|(n, _)| n != "AGENTS.md") {
+            instructions.push_str(&format!("\n\nInstrucciones del proyecto ({name}):\n{text}"));
+        }
         crate::providers::codex::CodexTurnSettings {
             cwd: self.guard.root().to_path_buf(),
-            permissions: Some(self.permissions),
-            instructions: Some(format!(
-                "Responde en el idioma del usuario. En tareas de varios pasos, mantén un plan \
-                 actualizado. {}",
-                permissions_note(self.permissions)
-            )),
+            permissions: Some(mode),
+            instructions: Some(instructions),
         }
     }
 
@@ -310,21 +559,58 @@ impl ToolExecutor for CodeToolExecutor {
         events: async_channel::Sender<AgentEvent>,
     ) -> BoxFuture<'static, String> {
         let guard = self.guard.clone();
-        let mode = self.permissions;
+        let mode = self.mode.clone();
+        let turn = self.turn.clone();
+        let allow = self.allow.clone();
+        let access = self.access.clone();
         Box::pin(async move {
+            let ctx = Ctx {
+                guard: &guard,
+                call: &call,
+                mode: &mode,
+                turn: &turn,
+                allow: &allow,
+                events: &events,
+            };
             let result = match call.name.as_str() {
-                "list_files" => list_files(&guard, &call),
-                "search_files" => search_files(&guard, &call),
-                "read_file" => read_file(&guard, &call),
-                "edit_file" => edit_file(&guard, &call, mode, &events).await,
+                "list_files" | "search_files" | "read_file" | "find_symbol" => {
+                    run_read_only(&guard, &call)
+                }
+                "edit_file" => edit_file(&ctx).await,
                 // `propose_edit` es el nombre antiguo de write_file (conversaciones previas).
-                "write_file" | "propose_edit" => write_file(&guard, &call, mode, &events).await,
-                "run_command" => run_command(&guard, &call, mode, &events).await,
+                "write_file" | "propose_edit" => write_file(&ctx).await,
+                "run_command" => run_command(&ctx).await,
+                "diagnostics" => diagnostics(&ctx).await,
+                "web_fetch" => web_fetch(&ctx).await,
+                "present_plan" => present_plan(&ctx).await,
+                "explore" => match access {
+                    Some(access) => {
+                        let task = arg_str(&call, "task").unwrap_or("").trim().to_string();
+                        if task.is_empty() {
+                            Err("Falta `task`".into())
+                        } else {
+                            crate::tools::explore::explore(access, guard.clone(), task, events.clone())
+                                .await
+                        }
+                    }
+                    None => Err("El subagente no está disponible con este modelo".into()),
+                },
                 "update_todos" => update_todos(&call, &events).await,
                 other => Err(format!("Herramienta desconocida: {other}")),
             };
             result.unwrap_or_else(|e| format!("Error: {e}"))
         })
+    }
+}
+
+/// Herramientas de sólo lectura (también las usa el subagente).
+pub(crate) fn run_read_only(guard: &FsGuard, call: &ToolCall) -> Result<String, String> {
+    match call.name.as_str() {
+        "list_files" => list_files(guard, call),
+        "search_files" => search_files(guard, call),
+        "read_file" => read_file(guard, call),
+        "find_symbol" => find_symbol(guard, call),
+        other => Err(format!("Herramienta no disponible: {other}")),
     }
 }
 
@@ -335,15 +621,22 @@ fn build_glob(guard: &FsGuard, pattern: &str) -> Result<ignore::overrides::Overr
     builder.build().map_err(|e| e.to_string())
 }
 
+fn optional_glob(
+    guard: &FsGuard,
+    pattern: Option<&str>,
+) -> Result<Option<ignore::overrides::Override>, String> {
+    match pattern.filter(|p| !p.trim().is_empty()) {
+        Some(pattern) => Ok(Some(build_glob(guard, pattern)?)),
+        None => Ok(None),
+    }
+}
+
 fn list_files(guard: &FsGuard, call: &ToolCall) -> Result<String, String> {
     let start = guard.resolve_existing(arg_str(call, "path").unwrap_or("."))?;
     if !start.is_dir() {
         return Err(format!("{} no es una carpeta", guard.relative(&start)));
     }
-    let glob = match arg_str(call, "pattern").filter(|p| !p.trim().is_empty()) {
-        Some(pattern) => Some(build_glob(guard, pattern)?),
-        None => None,
-    };
+    let glob = optional_glob(guard, arg_str(call, "pattern"))?;
     let limit = if glob.is_some() {
         usize::MAX
     } else {
@@ -378,32 +671,18 @@ fn list_files(guard: &FsGuard, call: &ToolCall) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn search_files(guard: &FsGuard, call: &ToolCall) -> Result<String, String> {
-    let query = arg_str(call, "query")
-        .filter(|q| !q.is_empty())
-        .ok_or("Falta `query`")?;
-    let is_regex = call.arguments.get("regex").and_then(Value::as_bool) == Some(true);
-    let case_sensitive =
-        call.arguments.get("case_sensitive").and_then(Value::as_bool) == Some(true);
-    let pattern = if is_regex {
-        query.to_string()
-    } else {
-        regex::escape(query)
-    };
-    let matcher = regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!case_sensitive)
-        .build()
-        .map_err(|e| format!("Expresión regular no válida: {e}"))?;
-    let glob = match arg_str(call, "glob").filter(|g| !g.trim().is_empty()) {
-        Some(pattern) => Some(build_glob(guard, pattern)?),
-        None => None,
-    };
+/// Líneas que cumplen `matcher` en los archivos del proyecto ('ruta:línea: texto').
+fn grep(
+    guard: &FsGuard,
+    matcher: &regex::Regex,
+    glob: Option<&ignore::overrides::Override>,
+) -> Vec<String> {
     let mut results = Vec::new();
     'files: for entry in guard.walk(guard.root(), usize::MAX) {
         if entry.is_dir {
             continue;
         }
-        if let Some(glob) = &glob
+        if let Some(glob) = glob
             && !glob.matched(&entry.absolute, false).is_whitelist()
         {
             continue;
@@ -426,8 +705,57 @@ fn search_files(guard: &FsGuard, call: &ToolCall) -> Result<String, String> {
             }
         }
     }
+    results
+}
+
+fn search_files(guard: &FsGuard, call: &ToolCall) -> Result<String, String> {
+    let query = arg_str(call, "query")
+        .filter(|q| !q.is_empty())
+        .ok_or("Falta `query`")?;
+    let is_regex = call.arguments.get("regex").and_then(Value::as_bool) == Some(true);
+    let case_sensitive =
+        call.arguments.get("case_sensitive").and_then(Value::as_bool) == Some(true);
+    let pattern = if is_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let matcher = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|e| format!("Expresión regular no válida: {e}"))?;
+    let glob = optional_glob(guard, arg_str(call, "glob"))?;
+    let results = grep(guard, &matcher, glob.as_ref());
     if results.is_empty() {
         Ok("Sin coincidencias".into())
+    } else {
+        Ok(results.join("\n"))
+    }
+}
+
+/// Expresión que reconoce la definición de `name` en los lenguajes habituales.
+pub fn symbol_regex(name: &str) -> Result<regex::Regex, String> {
+    let name = regex::escape(name.trim());
+    let keywords = "fn|struct|enum|trait|impl|mod|type|const|static|union|macro_rules!|\
+                    class|def|function|interface|func|var|let|val|object|record|namespace|module";
+    regex::Regex::new(&format!(
+        r"(?:^|[\s(])(?:{keywords})\s+(?:<[^>]*>\s*)?(?:\w+\s+for\s+)?{name}\b|\b{name}\s*[:=]\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>)|^\s*#define\s+{name}\b"
+    ))
+    .map_err(|e| e.to_string())
+}
+
+fn find_symbol(guard: &FsGuard, call: &ToolCall) -> Result<String, String> {
+    let name = arg_str(call, "name")
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .ok_or("Falta `name`")?;
+    let matcher = symbol_regex(name)?;
+    let glob = optional_glob(guard, arg_str(call, "glob"))?;
+    let results = grep(guard, &matcher, glob.as_ref());
+    if results.is_empty() {
+        Ok(format!(
+            "No se encontró la definición de {name}. Prueba search_files para ver dónde se usa."
+        ))
     } else {
         Ok(results.join("\n"))
     }
@@ -513,42 +841,97 @@ pub fn compute_diff(old: &str, new: &str) -> Vec<DiffLine> {
     lines
 }
 
-async fn request_approval(events: &async_channel::Sender<AgentEvent>, kind: ApprovalKind) -> bool {
-    let (request, response) = ApprovalRequest::new(kind);
-    if events.send(AgentEvent::Approval(request)).await.is_err() {
-        return false;
+/// Número de bloques de un diff (los mismos que separa `compute_diff`).
+pub fn hunk_count(lines: &[DiffLine]) -> usize {
+    if lines.is_empty() {
+        return 0;
     }
-    response.await.unwrap_or(false)
+    1 + lines.iter().filter(|l| l.is_separator() && l.text == "⋯").count()
 }
 
-/// Escribe `new_content` en `path` mostrando el diff y pidiendo permiso según el modo.
+/// Aplica sólo los bloques aceptados (en el orden de `compute_diff`); el resto
+/// del archivo queda como estaba.
+pub fn apply_hunks(old: &str, new: &str, accepted: &[bool]) -> String {
+    let diff = TextDiff::from_lines(old, new);
+    let groups = diff.grouped_ops(3);
+    let mut out = String::with_capacity(new.len().max(old.len()));
+    for op in diff.ops() {
+        let (tag, old_range, new_range) = op.as_tag_tuple();
+        let take_new = tag != DiffTag::Equal && {
+            let group = groups.iter().position(|g| {
+                g.iter().any(|o| {
+                    let (t, o_r, n_r) = o.as_tag_tuple();
+                    t == tag && o_r == old_range && n_r == new_range
+                })
+            });
+            group.is_some_and(|g| accepted.get(g).copied().unwrap_or(false))
+        };
+        if take_new {
+            for index in new_range {
+                out.push_str(diff.new_slice(index).unwrap_or(""));
+            }
+        } else {
+            for index in old_range {
+                out.push_str(diff.old_slice(index).unwrap_or(""));
+            }
+        }
+    }
+    out
+}
+
+/// Envía la solicitud a la UI y espera la respuesta (rechazada si se cierra).
+async fn ask(events: &async_channel::Sender<AgentEvent>, kind: ApprovalKind, partial: bool) -> (bool, ApprovalRequest) {
+    let (mut request, response) = ApprovalRequest::new(kind);
+    if partial {
+        request = request.with_partial();
+    }
+    if events.send(AgentEvent::Approval(request.clone())).await.is_err() {
+        return (false, request);
+    }
+    (response.await.unwrap_or(false), request)
+}
+
+/// Mensaje para las herramientas que cambian algo mientras se está en modo plan.
+fn plan_blocked(ctx: &Ctx<'_>) -> Option<String> {
+    (ctx.mode() == PermissionMode::Plan).then(|| {
+        "Estás en modo plan: todavía no puedes modificar nada. Termina de investigar y \
+         llama a present_plan; cuando el usuario lo apruebe podrás hacer este cambio."
+            .to_string()
+    })
+}
+
+/// Escribe `new_content` en `path` mostrando el diff y pidiendo permiso según el
+/// modo. Deja un checkpoint para poder revertir el cambio.
 async fn apply_write(
-    guard: &FsGuard,
-    call: &ToolCall,
+    ctx: &Ctx<'_>,
     path: &Path,
-    old_content: &str,
+    old_content: Option<&str>,
     new_content: &str,
-    mode: PermissionMode,
-    events: &async_channel::Sender<AgentEvent>,
 ) -> Result<String, String> {
-    let relative = guard.relative(path);
-    if old_content == new_content {
+    if let Some(blocked) = plan_blocked(ctx) {
+        return Ok(blocked);
+    }
+    let relative = ctx.guard.relative(path);
+    let old = old_content.unwrap_or("");
+    if old_content.is_some() && old == new_content {
         return Ok(format!("Sin cambios en {relative}"));
     }
-    let reason = arg_str(call, "reason").unwrap_or("").to_string();
-    let diff = compute_diff(old_content, new_content);
-    let added = diff.iter().filter(|l| l.tag == ChangeTag::Insert).count();
-    let removed = diff.iter().filter(|l| l.tag == ChangeTag::Delete).count();
-    let asked = mode == PermissionMode::Ask;
+    let reason = arg_str(ctx.call, "reason").unwrap_or("").to_string();
+    let diff = compute_diff(old, new_content);
+    let asked = ctx.mode() == PermissionMode::Ask;
+    let mut final_content = new_content.to_string();
+    let mut partial_note = String::new();
     if asked {
-        let approved = request_approval(
-            events,
+        let hunks = hunk_count(&diff);
+        let (approved, request) = ask(
+            ctx.events,
             ApprovalKind::Edit {
                 path: relative.clone(),
                 reason,
                 diff,
-                call_id: Some(call.id.clone()),
+                call_id: Some(ctx.call.id.clone()),
             },
+            hunks > 1,
         )
         .await;
         if !approved {
@@ -556,39 +939,72 @@ async fn apply_write(
                 "El usuario rechazó la edición de {relative}. No se escribió nada."
             ));
         }
+        if let Some(accepted) = request.accepted_hunks().filter(|a| a.iter().any(|x| !x)) {
+            final_content = apply_hunks(old, new_content, &accepted);
+            let kept = accepted.iter().filter(|a| **a).count();
+            partial_note = format!(
+                " El usuario aceptó sólo {kept} de {} bloques; el resto no se aplicó: vuelve a leer el archivo antes de seguir editándolo.",
+                accepted.len()
+            );
+            // La tarjeta muestra lo que de verdad se escribió.
+            let _ = ctx
+                .events
+                .send(AgentEvent::EditApplied {
+                    call_id: ctx.call.id.clone(),
+                    diff: compute_diff(old, &final_content),
+                })
+                .await;
+        }
     } else {
-        let _ = events
+        let _ = ctx
+            .events
             .send(AgentEvent::EditApplied {
-                call_id: call.id.clone(),
+                call_id: ctx.call.id.clone(),
                 diff,
             })
             .await;
     }
+    checkpoints::record(
+        &ctx.call.id,
+        ctx.turn,
+        ctx.guard.root(),
+        path,
+        &relative,
+        old_content,
+        &final_content,
+    );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, new_content).map_err(|e| e.to_string())?;
+    std::fs::write(path, &final_content).map_err(|e| e.to_string())?;
+    let (added, removed) = {
+        let diff = TextDiff::from_lines(old, final_content.as_str());
+        let mut counts = (0, 0);
+        for change in diff.iter_all_changes() {
+            match change.tag() {
+                ChangeTag::Insert => counts.0 += 1,
+                ChangeTag::Delete => counts.1 += 1,
+                ChangeTag::Equal => {}
+            }
+        }
+        counts
+    };
     Ok(format!(
-        "{}Cambios aplicados en {relative} (+{added} -{removed}).",
+        "{}Cambios aplicados en {relative} (+{added} -{removed}).{partial_note}",
         if asked { "El usuario aprobó la edición. " } else { "" }
     ))
 }
 
-async fn write_file(
-    guard: &FsGuard,
-    call: &ToolCall,
-    mode: PermissionMode,
-    events: &async_channel::Sender<AgentEvent>,
-) -> Result<String, String> {
-    let requested = arg_str(call, "path").ok_or("Falta `path`")?;
-    let new_content = arg_str(call, "new_content").ok_or("Falta `new_content`")?;
-    let path = guard.resolve_for_write(requested)?;
+async fn write_file(ctx: &Ctx<'_>) -> Result<String, String> {
+    let requested = arg_str(ctx.call, "path").ok_or("Falta `path`")?;
+    let new_content = arg_str(ctx.call, "new_content").ok_or("Falta `new_content`")?;
+    let path = ctx.guard.resolve_for_write(requested)?;
     let old_content = if path.exists() {
-        guard.read_text(requested)?.1
+        Some(ctx.guard.read_text(requested)?.1)
     } else {
-        String::new()
+        None
     };
-    apply_write(guard, call, &path, &old_content, new_content, mode, events).await
+    apply_write(ctx, &path, old_content.as_deref(), new_content).await
 }
 
 /// Sustituye `old` por `new` en `content`; acepta que el modelo escriba `\n`
@@ -610,29 +1026,21 @@ pub fn replace_exact(
     match content.matches(old.as_str()).count() {
         0 => Err("No se encontró `old_string` en el archivo. Vuelve a leerlo y copia el texto exacto, con su indentación.".into()),
         1 => Ok(content.replacen(old.as_str(), &new, 1)),
-        n if replace_all => {
-            let _ = n;
-            Ok(content.replace(old.as_str(), &new))
-        }
+        _ if replace_all => Ok(content.replace(old.as_str(), &new)),
         n => Err(format!(
             "`old_string` aparece {n} veces. Añade líneas de contexto para que sea único o usa `replace_all`."
         )),
     }
 }
 
-async fn edit_file(
-    guard: &FsGuard,
-    call: &ToolCall,
-    mode: PermissionMode,
-    events: &async_channel::Sender<AgentEvent>,
-) -> Result<String, String> {
-    let requested = arg_str(call, "path").ok_or("Falta `path`")?;
-    let old = arg_str(call, "old_string").ok_or("Falta `old_string`")?;
-    let new = arg_str(call, "new_string").ok_or("Falta `new_string`")?;
-    let replace_all = call.arguments.get("replace_all").and_then(Value::as_bool) == Some(true);
-    let (path, content) = guard.read_text(requested)?;
+async fn edit_file(ctx: &Ctx<'_>) -> Result<String, String> {
+    let requested = arg_str(ctx.call, "path").ok_or("Falta `path`")?;
+    let old = arg_str(ctx.call, "old_string").ok_or("Falta `old_string`")?;
+    let new = arg_str(ctx.call, "new_string").ok_or("Falta `new_string`")?;
+    let replace_all = ctx.call.arguments.get("replace_all").and_then(Value::as_bool) == Some(true);
+    let (path, content) = ctx.guard.read_text(requested)?;
     let updated = replace_exact(&content, old, new, replace_all)?;
-    apply_write(guard, call, &path, &content, &updated, mode, events).await
+    apply_write(ctx, &path, Some(&content), &updated).await
 }
 
 async fn update_todos(
@@ -652,37 +1060,166 @@ async fn update_todos(
     Ok(format!("Lista actualizada: {done} de {total} completadas."))
 }
 
-async fn run_command(
-    guard: &FsGuard,
-    call: &ToolCall,
-    mode: PermissionMode,
-    events: &async_channel::Sender<AgentEvent>,
-) -> Result<String, String> {
-    let command = arg_str(call, "command")
-        .filter(|c| !c.trim().is_empty())
-        .ok_or("Falta `command`")?
+async fn present_plan(ctx: &Ctx<'_>) -> Result<String, String> {
+    let plan = arg_str(ctx.call, "plan")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or("Falta `plan`")?
         .to_string();
-    let timeout = Duration::from_secs(
-        arg_usize(call, "timeout_secs")
-            .map_or(DEFAULT_COMMAND_TIMEOUT, |t| t as u64)
-            .clamp(1, MAX_COMMAND_TIMEOUT),
-    );
-    let needs_approval = match mode {
-        PermissionMode::Ask => true,
-        PermissionMode::Auto => !is_safe_command(&command),
+    if ctx.mode() != PermissionMode::Plan {
+        return Ok("No estás en modo plan: puedes seguir con la tarea directamente.".into());
+    }
+    let (approved, _) = ask(
+        ctx.events,
+        ApprovalKind::Plan {
+            plan,
+            call_id: Some(ctx.call.id.clone()),
+        },
+        false,
+    )
+    .await;
+    if !approved {
+        return Ok(
+            "El usuario rechazó el plan. No hagas cambios: pregúntale qué quiere distinto.".into(),
+        );
+    }
+    *ctx.mode.lock().unwrap() = PermissionMode::Auto;
+    let _ = ctx
+        .events
+        .send(AgentEvent::PermissionChanged(PermissionMode::Auto))
+        .await;
+    Ok("El usuario aprobó el plan. Ya estás en modo Supervisado: puedes editar archivos \
+        y ejecutar comandos seguros. Sigue el plan y mantén la lista de tareas al día."
+        .into())
+}
+
+// ------------------------------------------------------------------ comandos
+
+/// Comandos en marcha: id de llamada → señal para detenerlos desde la UI.
+static RUNNING: LazyLock<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>> =
+    LazyLock::new(Default::default);
+
+/// Detiene un comando en marcha (botón «Detener» de la terminal).
+pub fn stop_command(id: &str) -> bool {
+    RUNNING
+        .lock()
+        .unwrap()
+        .remove(id)
+        .is_some_and(|tx| tx.send(()).is_ok())
+}
+
+/// Termina un proceso y todos sus hijos (cargo, node… lanzados desde la shell).
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status();
+    }
+}
+
+/// Si el turno se detiene a mitad, el futuro se suelta: el guardián mata el
+/// árbol de procesos y quita el comando del registro.
+struct ProcessGuard {
+    id: String,
+    pid: Option<u32>,
+    finished: bool,
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap().remove(&self.id);
+        if !self.finished
+            && let Some(pid) = self.pid
+        {
+            kill_tree(pid);
+        }
+    }
+}
+
+/// Lee una salida línea a línea, la envía en vivo y la acumula.
+async fn pump(
+    reader: impl AsyncRead + Unpin,
+    id: String,
+    events: async_channel::Sender<AgentEvent>,
+) -> String {
+    let mut reader = BufReader::new(reader);
+    let mut buffer = Vec::new();
+    let mut all = String::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buffer).into_owned();
+                if all.len() < MAX_CAPTURE_BYTES {
+                    all.push_str(&text);
+                }
+                let _ = events
+                    .send(AgentEvent::CommandChunk {
+                        id: id.clone(),
+                        text,
+                    })
+                    .await;
+            }
+        }
+    }
+    all
+}
+
+enum Outcome {
+    Exited(Option<i32>),
+    TimedOut,
+    Stopped,
+    Failed(String),
+}
+
+/// Pide permiso si hace falta y ejecuta el comando con salida en vivo.
+async fn exec_command(ctx: &Ctx<'_>, command: &str, timeout: Duration) -> Result<String, String> {
+    let allowed = is_allowed(&ctx.allow.lock().unwrap(), command);
+    let needs_approval = match ctx.mode() {
+        PermissionMode::Ask => !allowed,
+        PermissionMode::Auto => !is_safe_command(command) && !allowed,
         PermissionMode::Full => false,
+        PermissionMode::Plan => {
+            if !is_safe_command(command) && !allowed {
+                return Ok(format!(
+                    "Estás en modo plan: sólo puedes ejecutar comandos de lectura. No se ejecutó: {command}"
+                ));
+            }
+            false
+        }
     };
     if needs_approval {
-        let approved = request_approval(
-            events,
+        let (approved, request) = ask(
+            ctx.events,
             ApprovalKind::Command {
-                command: command.clone(),
-                call_id: Some(call.id.clone()),
+                command: command.to_string(),
+                call_id: Some(ctx.call.id.clone()),
             },
+            false,
         )
         .await;
         if !approved {
             return Ok(format!("El usuario rechazó ejecutar: {command}"));
+        }
+        if request.always()
+            && let Some(rule) = command_rule(command)
+        {
+            let mut allow = ctx.allow.lock().unwrap();
+            if !allow.contains(&rule) {
+                allow.push(rule);
+            }
         }
     }
 
@@ -697,11 +1234,11 @@ async fn run_command(
         p
     } else {
         let mut p = tokio::process::Command::new("sh");
-        p.args(["-c", &command]);
+        p.args(["-c", command]);
         p
     };
     process
-        .current_dir(guard.root())
+        .current_dir(ctx.guard.root())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -709,39 +1246,322 @@ async fn run_command(
     #[cfg(windows)]
     process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-    let child = process
-        .spawn()
-        .map_err(|e| format!("No se pudo ejecutar: {e}"))?;
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.trim().is_empty() {
-                text.push_str("\n[stderr]\n");
-                text.push_str(&stderr);
-            }
-            let code = output
-                .status
-                .code()
-                .map_or("desconocido".to_string(), |c| c.to_string());
-            format!(
-                "Código de salida: {code}\n{}",
-                truncate(text, MAX_OUTPUT_CHARS)
-            )
+    let id = ctx.call.id.clone();
+    let _ = ctx
+        .events
+        .send(AgentEvent::CommandStarted {
+            id: id.clone(),
+            command: command.to_string(),
+        })
+        .await;
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let output = format!("No se pudo ejecutar: {e}");
+            let _ = ctx
+                .events
+                .send(AgentEvent::CommandFinished {
+                    id,
+                    output: output.clone(),
+                })
+                .await;
+            return Err(output);
         }
-        Ok(Err(e)) => format!("Error al ejecutar: {e}"),
-        Err(_) => format!(
-            "Tiempo agotado ({} s): el proceso fue terminado",
+    };
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    RUNNING.lock().unwrap().insert(id.clone(), stop_tx);
+    let mut guard = ProcessGuard {
+        id: id.clone(),
+        pid: child.id(),
+        finished: false,
+    };
+    let stdout = child.stdout.take().map(|s| {
+        tokio::spawn(pump(s, id.clone(), ctx.events.clone()))
+    });
+    let stderr = child.stderr.take().map(|s| {
+        tokio::spawn(pump(s, id.clone(), ctx.events.clone()))
+    });
+
+    let outcome = tokio::select! {
+        status = child.wait() => match status {
+            Ok(status) => Outcome::Exited(status.code()),
+            Err(e) => Outcome::Failed(e.to_string()),
+        },
+        _ = tokio::time::sleep(timeout) => Outcome::TimedOut,
+        _ = stop_rx => Outcome::Stopped,
+    };
+    if !matches!(outcome, Outcome::Exited(_))
+        && let Some(pid) = guard.pid
+    {
+        kill_tree(pid);
+        let _ = child.kill().await;
+    }
+    guard.finished = true;
+    drop(guard);
+
+    // Tras salir, se da un margen para vaciar las tuberías (un proceso hijo en
+    // segundo plano podría mantenerlas abiertas).
+    let collect = |handle: Option<tokio::task::JoinHandle<String>>| async move {
+        match handle {
+            Some(handle) => tokio::time::timeout(Duration::from_secs(3), handle)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    };
+    let out = collect(stdout).await;
+    let err = collect(stderr).await;
+    let mut text = out;
+    if !err.trim().is_empty() {
+        text.push_str("\n[stderr]\n");
+        text.push_str(&err);
+    }
+    let text = truncate(text, MAX_OUTPUT_CHARS);
+    let output = match outcome {
+        Outcome::Exited(code) => format!(
+            "Código de salida: {}\n{text}",
+            code.map_or("desconocido".to_string(), |c| c.to_string())
+        ),
+        Outcome::TimedOut => format!(
+            "Tiempo agotado ({} s): el proceso fue terminado\n{text}",
             timeout.as_secs()
         ),
+        Outcome::Stopped => format!("Detenido por el usuario: el proceso fue terminado\n{text}"),
+        Outcome::Failed(e) => format!("Error al ejecutar: {e}\n{text}"),
     };
-    let _ = events
-        .send(AgentEvent::CommandOutput {
-            command: command.clone(),
+    let _ = ctx
+        .events
+        .send(AgentEvent::CommandFinished {
+            id,
             output: output.clone(),
         })
         .await;
     Ok(output)
+}
+
+async fn run_command(ctx: &Ctx<'_>) -> Result<String, String> {
+    let command = arg_str(ctx.call, "command")
+        .filter(|c| !c.trim().is_empty())
+        .ok_or("Falta `command`")?
+        .to_string();
+    let timeout = Duration::from_secs(
+        arg_usize(ctx.call, "timeout_secs")
+            .map_or(DEFAULT_COMMAND_TIMEOUT, |t| t as u64)
+            .clamp(1, MAX_COMMAND_TIMEOUT),
+    );
+    exec_command(ctx, &command, timeout).await
+}
+
+// ------------------------------------------------------------------ diagnostics
+
+/// Comando de comprobación según el tipo de proyecto.
+pub fn diagnostics_command(root: &Path) -> Option<&'static str> {
+    if root.join("Cargo.toml").exists() {
+        Some("cargo check --message-format=short")
+    } else if root.join("tsconfig.json").exists() {
+        Some("npx tsc --noEmit --pretty false")
+    } else if root.join("go.mod").exists() {
+        Some("go vet ./...")
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Diagnostic {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub error: bool,
+    pub message: String,
+}
+
+/// Reconoce «ruta:línea:col: error: …» (rustc, go) y «ruta(línea,col): error …» (tsc).
+pub fn parse_diagnostics(output: &str, any_is_error: bool) -> Vec<Diagnostic> {
+    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?P<path>(?:[A-Za-z]:)?[^\s:()][^:()]*?)(?::(?P<l1>\d+):(?P<c1>\d+):|\((?P<l2>\d+),(?P<c2>\d+)\):)\s*(?P<msg>.+)$",
+        )
+        .unwrap()
+    });
+    let mut seen = std::collections::HashSet::new();
+    output
+        .lines()
+        .filter_map(|line| {
+            let caps = PATTERN.captures(line.trim_end())?;
+            let message = caps["msg"].trim().to_string();
+            let lower = message.to_lowercase();
+            let error = lower.starts_with("error");
+            let warning = lower.starts_with("warning");
+            if !(error || warning || any_is_error) {
+                return None;
+            }
+            let number = |a: &str, b: &str| {
+                caps.name(a)
+                    .or_else(|| caps.name(b))
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0)
+            };
+            let diagnostic = Diagnostic {
+                path: caps["path"].replace('\\', "/"),
+                line: number("l1", "l2"),
+                column: number("c1", "c2"),
+                error: error || (any_is_error && !warning),
+                message,
+            };
+            seen.insert(line.to_string()).then_some(diagnostic)
+        })
+        .collect()
+}
+
+async fn diagnostics(ctx: &Ctx<'_>) -> Result<String, String> {
+    let command = diagnostics_command(ctx.guard.root()).ok_or(
+        "No reconozco el tipo de proyecto (busco Cargo.toml, tsconfig.json o go.mod). Usa run_command con el comando de compilación.",
+    )?;
+    let output = exec_command(ctx, command, Duration::from_secs(MAX_COMMAND_TIMEOUT)).await?;
+    if !output.starts_with("Código de salida") {
+        return Ok(output);
+    }
+    let code = output
+        .lines()
+        .next()
+        .and_then(|l| l.rsplit(' ').next())
+        .unwrap_or("?")
+        .to_string();
+    let found = parse_diagnostics(&output, command.starts_with("go "));
+    let errors = found.iter().filter(|d| d.error).count();
+    let warnings = found.len() - errors;
+    if found.is_empty() {
+        return Ok(if code == "0" {
+            format!("`{command}`: sin errores ni avisos.")
+        } else {
+            let tail: Vec<&str> = output.lines().rev().take(40).collect();
+            format!(
+                "`{command}` terminó con código {code} pero no reconocí los errores. Final de la salida:\n{}",
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            )
+        });
+    }
+    let mut lines = vec![format!(
+        "`{command}` (código {code}): {errors} errores, {warnings} avisos"
+    )];
+    lines.extend(found.iter().take(MAX_DIAGNOSTICS).map(|d| {
+        format!(
+            "{} {}:{}:{} {}",
+            if d.error { "error" } else { "aviso" },
+            d.path,
+            d.line,
+            d.column,
+            d.message
+        )
+    }));
+    if found.len() > MAX_DIAGNOSTICS {
+        lines.push(format!("[… {} más …]", found.len() - MAX_DIAGNOSTICS));
+    }
+    Ok(lines.join("\n"))
+}
+
+// ------------------------------------------------------------------ web_fetch
+
+/// Texto legible de una página HTML.
+pub fn html_to_text(html: &str) -> String {
+    static DROP: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<(script|style|noscript|svg|head)\b.*?</(script|style|noscript|svg|head)>|<!--.*?-->").unwrap()
+    });
+    static BREAKS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|pre|section|article|header|footer|table|ul|ol)>").unwrap()
+    });
+    static TAGS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)<[^>]+>").unwrap());
+    let text = DROP.replace_all(html, " ");
+    let text = BREAKS.replace_all(&text, "\n");
+    let text = TAGS.replace_all(&text, "");
+    let text = text
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&");
+    let mut out = String::new();
+    let mut blank = false;
+    for line in text.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            if !blank && !out.is_empty() {
+                out.push('\n');
+            }
+            blank = true;
+        } else {
+            out.push_str(&line);
+            out.push('\n');
+            blank = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+async fn web_fetch(ctx: &Ctx<'_>) -> Result<String, String> {
+    let url = arg_str(ctx.call, "url").map(str::trim).ok_or("Falta `url`")?;
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("URL no válida: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Sólo se admiten URLs http o https".into());
+    }
+    // En «Preguntar» también se pide permiso para salir a la red.
+    let request = format!("web_fetch {parsed}");
+    if ctx.mode() == PermissionMode::Ask && !is_allowed(&ctx.allow.lock().unwrap(), &request) {
+        let (approved, _) = ask(
+            ctx.events,
+            ApprovalKind::Command {
+                command: request,
+                call_id: Some(ctx.call.id.clone()),
+            },
+            false,
+        )
+        .await;
+        if !approved {
+            return Ok(format!("El usuario rechazó descargar {parsed}"));
+        }
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .user_agent("Mozilla/5.0 (compatible; Nexo)")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = client
+        .get(parsed.clone())
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo descargar: {e}"))?;
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let textual = content_type.is_empty()
+        || ["text/", "json", "xml", "javascript", "yaml", "markdown"]
+            .iter()
+            .any(|t| content_type.contains(t));
+    if !textual {
+        return Err(format!("El contenido no es texto ({content_type})"));
+    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    let body = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FETCH_BYTES)]).into_owned();
+    let text = if content_type.contains("html") || body.trim_start().starts_with('<') {
+        html_to_text(&body)
+    } else {
+        body
+    };
+    Ok(format!(
+        "{} (HTTP {})\n\n{}",
+        parsed,
+        status.as_u16(),
+        truncate(text, MAX_OUTPUT_CHARS)
+    ))
 }
 
 #[cfg(test)]
@@ -791,11 +1611,16 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_search_and_read_in_a_folder() {
+    fn tools_list_search_find_and_read_in_a_folder() {
         let dir = std::env::temp_dir().join(format!("nexo-harness-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/main.rs"), "fn main() {\n    saludo();\n}\n").unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn main() {\n    saludo();\n}\n\npub fn saludo() {}\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("README.md"), "Saludo inicial\n").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Usa tabs.\n").unwrap();
         let guard = FsGuard::new(&dir).unwrap();
 
         let listed = list_files(&guard, &call("list_files", json!({ "path": ".", "pattern": "**/*.rs" }))).unwrap();
@@ -806,8 +1631,14 @@ mod tests {
         let literal = search_files(&guard, &call("search_files", json!({ "query": "SALUDO" }))).unwrap();
         assert!(literal.contains("README") && literal.contains("main.rs"));
 
+        let symbol = find_symbol(&guard, &call("find_symbol", json!({ "name": "saludo" }))).unwrap();
+        assert!(symbol.contains("main.rs:5:") && !symbol.contains("main.rs:2:"), "{symbol}");
+
         let both = read_file(&guard, &call("read_file", json!({ "paths": ["src/main.rs", "README.md"] }))).unwrap();
         assert!(both.contains("=== src/main.rs ===") && both.contains("Saludo inicial"));
+
+        let (name, text) = load_instructions(&dir).unwrap();
+        assert_eq!((name.as_str(), text.as_str()), ("AGENTS.md", "Usa tabs."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -820,6 +1651,7 @@ mod tests {
             "git diff && cargo check",
             r"& C:\Tools\git.exe log -5",
             "node --version",
+            "npx tsc --noEmit --pretty false",
         ] {
             assert!(is_safe_command(safe), "{safe}");
         }
@@ -834,9 +1666,109 @@ mod tests {
             "Get-ChildItem | ForEach-Object { Remove-Item $_ }",
             "git status; Remove-Item x",
             "python script.py",
+            "npx tsc",
             "",
         ] {
             assert!(!is_safe_command(risky), "{risky}");
         }
+    }
+
+    #[test]
+    fn allow_rules_match_program_and_subcommand() {
+        assert_eq!(command_rule("cargo run --release").as_deref(), Some("cargo run"));
+        assert_eq!(command_rule("npm install left-pad").as_deref(), Some("npm install"));
+        assert_eq!(command_rule("make").as_deref(), Some("make"));
+        assert_eq!(command_rule("cargo run; rm -rf x"), None);
+        assert_eq!(command_rule("echo hi > x"), None);
+        assert_eq!(
+            command_rule(r#""C:\\Users\\x\\pwsh.exe" -Command 'git status --short'"#).as_deref(),
+            Some("git status")
+        );
+        assert_eq!(command_rule("bash -lc 'cargo test'").as_deref(), Some("cargo test"));
+        assert_eq!(command_rule("pwsh"), None);
+        let rules = vec!["cargo run".to_string()];
+        assert!(is_allowed(&rules, "cargo run -- --help"));
+        assert!(!is_allowed(&rules, "cargo publish"));
+        assert!(!is_allowed(&rules, "cargo run && git push"));
+    }
+
+    #[test]
+    fn partial_hunks_apply_only_accepted_blocks() {
+        let old: String = (1..=30).map(|i| format!("línea {i}\n")).collect();
+        let new = old
+            .replace("línea 2\n", "LÍNEA 2\n")
+            .replace("línea 25\n", "LÍNEA 25\n");
+        let diff = compute_diff(&old, &new);
+        assert_eq!(hunk_count(&diff), 2);
+        let first = apply_hunks(&old, &new, &[true, false]);
+        assert!(first.contains("LÍNEA 2\n") && first.contains("línea 25\n"));
+        let second = apply_hunks(&old, &new, &[false, true]);
+        assert!(second.contains("línea 2\n") && second.contains("LÍNEA 25\n"));
+        assert_eq!(apply_hunks(&old, &new, &[true, true]), new);
+        assert_eq!(apply_hunks(&old, &new, &[false, false]), old);
+    }
+
+    #[test]
+    fn diagnostics_are_parsed_from_rustc_tsc_and_go() {
+        let cargo = "src\\main.rs:10:5: error[E0425]: cannot find value `x`\nsrc/lib.rs:3:1: warning: unused import\n    Checking nexo v0.0.3\nerror: could not compile `nexo`";
+        let found = parse_diagnostics(cargo, false);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].path, "src/main.rs");
+        assert_eq!((found[0].line, found[0].column, found[0].error), (10, 5, true));
+        assert!(!found[1].error);
+        let tsc = "src/app.ts(4,12): error TS2304: Cannot find name 'foo'.";
+        let found = parse_diagnostics(tsc, false);
+        assert_eq!((found[0].path.as_str(), found[0].line, found[0].column), ("src/app.ts", 4, 12));
+        let go = "./main.go:7:2: fmt.Printf format %d has arg of wrong type";
+        assert!(parse_diagnostics(go, true)[0].error);
+    }
+
+    #[tokio::test]
+    async fn commands_stream_output_and_can_be_stopped() {
+        let dir = std::env::temp_dir().join(format!("nexo-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = FsGuard::new(&dir).unwrap();
+        let mode = Arc::new(Mutex::new(PermissionMode::Full));
+        let allow = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = async_channel::unbounded();
+
+        let echo = call("run_command", json!({ "command": "echo hola-nexo" }));
+        let ctx = Ctx { guard: &guard, call: &echo, mode: &mode, turn: "t", allow: &allow, events: &tx };
+        let output = run_command(&ctx).await.unwrap();
+        assert!(output.starts_with("Código de salida: 0"), "{output}");
+        assert!(output.contains("hola-nexo"));
+        let mut chunks = String::new();
+        let mut finished = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::CommandChunk { text, .. } => chunks.push_str(&text),
+                AgentEvent::CommandFinished { .. } => finished = true,
+                _ => {}
+            }
+        }
+        assert!(chunks.contains("hola-nexo") && finished);
+
+        let mut slow = call(
+            "run_command",
+            json!({ "command": if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" } }),
+        );
+        slow.id = "slow".into();
+        let ctx = Ctx { guard: &guard, call: &slow, mode: &mode, turn: "t", allow: &allow, events: &tx };
+        let started = std::time::Instant::now();
+        let stopper = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            stop_command("slow")
+        });
+        let output = run_command(&ctx).await.unwrap();
+        assert!(stopper.await.unwrap());
+        assert!(output.starts_with("Detenido por el usuario"), "{output}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn html_becomes_readable_text() {
+        let html = "<html><head><title>x</title><style>p{}</style></head><body><h1>Hola</h1><p>uno &amp; dos</p><script>alert(1)</script><ul><li>a</li><li>b</li></ul></body></html>";
+        assert_eq!(html_to_text(html), "Hola\nuno & dos\na\nb");
     }
 }

@@ -19,7 +19,7 @@ use crate::db::models::{ProviderKey, ProviderKind};
 use crate::providers::{ModelInfo, PermissionMode, create_provider, effort_label};
 use crate::ui::chat_view::ChatView;
 use crate::ui::code_view::CodeView;
-use crate::ui::images_view::ImagesView;
+use crate::ui::images_view::{DraggedImage, ImagesView, SendImageToChat};
 use crate::ui::settings_view::{SettingsSaved, SettingsView};
 use crate::ui::spending_view::SpendingView;
 
@@ -155,6 +155,16 @@ pub mod icon {
     pub const SPINNER: &str = "icons/circle-notch.svg";
     pub const SEARCH: &str = "icons/magnifying-glass.svg";
     pub const LIST: &str = "icons/list-bullets.svg";
+    pub const STAR: &str = "icons/star.svg";
+    pub const STAR_FILL: &str = "icons/star-fill.svg";
+    pub const CARET_LEFT: &str = "icons/caret-left.svg";
+    pub const CARET_RIGHT: &str = "icons/caret-right.svg";
+    pub const EXPAND: &str = "icons/arrows-out.svg";
+    pub const SHUFFLE: &str = "icons/shuffle.svg";
+    pub const MAGIC: &str = "icons/magic-wand.svg";
+    pub const STOP: &str = "icons/stop.svg";
+    pub const BRUSH: &str = "icons/paint-brush.svg";
+    pub const OPEN: &str = "icons/arrow-square-out.svg";
 }
 
 /// Icono SVG con tamaño y color.
@@ -345,7 +355,9 @@ actions!(
         Paste,
         Cut,
         Copy,
-        Submit
+        Submit,
+        HistoryUp,
+        HistoryDown
     ]
 );
 
@@ -365,11 +377,25 @@ pub fn bind_text_input_keys(cx: &mut App) {
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("enter", Submit, context),
+        KeyBinding::new("up", HistoryUp, context),
+        KeyBinding::new("down", HistoryDown, context),
     ]);
 }
 
 /// Evento emitido al pulsar Enter.
 pub struct TextSubmitted;
+
+/// Flecha arriba (-1) o abajo (+1) en un campo de una línea (historial).
+pub struct TextHistory(pub i32);
+
+/// Lo que se pegó en un campo que admite adjuntos y no es texto.
+pub enum Pasted {
+    Image(gpui::Image),
+    Paths(Vec<std::path::PathBuf>),
+    /// El portapapeles tiene algo que GPUI no sabe leer (p. ej. una captura
+    /// en formato de mapa de bits).
+    Unknown,
+}
 
 /// Campo de texto de una línea con selección, portapapeles e IME.
 pub struct TextInput {
@@ -384,9 +410,43 @@ pub struct TextInput {
     scroll_x: Pixels,
     is_selecting: bool,
     chromeless: bool,
+    accepts_files: bool,
 }
 
 impl EventEmitter<TextSubmitted> for TextInput {}
+impl EventEmitter<TextHistory> for TextInput {}
+
+/// Rutas de archivos existentes en un texto pegado: una por línea, entre
+/// comillas («Copiar como ruta») o seguidas sin separar (como las da GPUI al
+/// copiar archivos en el Explorador). Vacío si el texto no es sólo rutas.
+pub fn pasted_paths(text: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let line = line.trim_matches('"');
+        let bytes = line.as_bytes();
+        // Cada «X:\» abre una ruta nueva: los dos puntos sólo van tras la unidad.
+        let starts: Vec<usize> = (0..bytes.len())
+            .filter(|&i| {
+                bytes[i].is_ascii_alphabetic()
+                    && bytes.get(i + 1) == Some(&b':')
+                    && matches!(bytes.get(i + 2), Some(b'\\') | Some(b'/'))
+            })
+            .collect();
+        if starts.first() != Some(&0) {
+            return Vec::new();
+        }
+        for (n, &start) in starts.iter().enumerate() {
+            let end = starts.get(n + 1).copied().unwrap_or(line.len());
+            let path = std::path::PathBuf::from(line[start..end].trim().trim_matches('"'));
+            if !path.is_file() {
+                return Vec::new();
+            }
+            paths.push(path);
+        }
+    }
+    paths
+}
+impl EventEmitter<Pasted> for TextInput {}
 
 impl TextInput {
     pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
@@ -402,7 +462,14 @@ impl TextInput {
             scroll_x: px(0.),
             is_selecting: false,
             chromeless: false,
+            accepts_files: false,
         }
+    }
+
+    /// Al pegar imágenes o archivos, avisa con `Pasted` en lugar de pegar texto.
+    pub fn accept_files(mut self) -> Self {
+        self.accepts_files = true;
+        self
     }
 
     /// Variante sin marco ni fondo, para integrarla en compositores.
@@ -465,6 +532,19 @@ impl TextInput {
         cx.emit(TextSubmitted);
     }
 
+    fn history_up(&mut self, _: &HistoryUp, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextHistory(-1));
+    }
+
+    fn history_down(&mut self, _: &HistoryDown, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextHistory(1));
+    }
+
+    /// Da el foco al campo.
+    pub fn focus(&self, window: &mut Window) {
+        window.focus(&self.focus_handle);
+    }
+
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx)
@@ -505,7 +585,33 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let item = cx.read_from_clipboard();
+        if self.accepts_files {
+            let image = item.as_ref().and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(image) = image {
+                cx.emit(Pasted::Image(image));
+                return;
+            }
+            match item.as_ref().and_then(|item| item.text()) {
+                Some(text) => {
+                    let paths = pasted_paths(&text);
+                    if !paths.is_empty() {
+                        cx.emit(Pasted::Paths(paths));
+                        return;
+                    }
+                }
+                None => {
+                    cx.emit(Pasted::Unknown);
+                    return;
+                }
+            }
+        }
+        if let Some(text) = item.and_then(|item| item.text()) {
             let single_line = text.replace("\r\n", " ").replace('\n', " ");
             self.replace_text_in_range(None, &single_line, window, cx);
         }
@@ -974,6 +1080,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::history_up))
+            .on_action(cx.listener(Self::history_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1712,6 +1820,7 @@ pub fn permission_look(mode: PermissionMode) -> (&'static str, Rgba) {
         PermissionMode::Ask => (icon::PERMISSION_ASK, theme::muted()),
         PermissionMode::Auto => (icon::PERMISSION_AUTO, theme::accent()),
         PermissionMode::Full => (icon::PERMISSION_FULL, theme::provider(ProviderKind::Anthropic)),
+        PermissionMode::Plan => (icon::LIST, theme::success()),
     }
 }
 
@@ -2137,6 +2246,12 @@ impl AppShell {
         })
         .detach();
 
+        // «Enviar al chat» desde el Modo Imágenes.
+        cx.subscribe(&images, |this, _, event: &SendImageToChat, cx| {
+            this.send_image_to_chat(&event.0, cx)
+        })
+        .detach();
+
         let mode = if ModelSelection::available(cx).is_empty() {
             Mode::Settings
         } else {
@@ -2150,6 +2265,14 @@ impl AppShell {
             images,
             spending,
         }
+    }
+
+    /// Adjunta una imagen al próximo mensaje del chat y cambia al Modo Chat.
+    fn send_image_to_chat(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        self.chat
+            .update(cx, |chat, cx| chat.add_attachment_path(path, cx));
+        self.mode = Mode::Chat;
+        cx.notify();
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2195,6 +2318,15 @@ impl AppShell {
                     },
                 ))
                 .tooltip(tooltip(mode.label()))
+                // Una imagen de la galería soltada sobre el Chat se adjunta allí.
+                .when(mode == Mode::Chat, |d| {
+                    d.drag_over::<DraggedImage>(|s, _, _, _| {
+                        s.bg(theme::tint(theme::accent(), 0.25))
+                    })
+                    .on_drop(cx.listener(|this, dragged: &DraggedImage, _, cx| {
+                        this.send_image_to_chat(&dragged.path, cx)
+                    }))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.mode = mode;
                     if mode == Mode::Spending {

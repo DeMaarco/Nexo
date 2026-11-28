@@ -207,14 +207,33 @@ async fn summarize(
     model: &str,
     prompt: String,
 ) -> Result<(String, TokenUsage), String> {
+    let (text, usage) =
+        one_shot(provider, api_key, model, None, SUMMARY_INSTRUCTIONS, prompt).await?;
+    if text.is_empty() {
+        Err("El modelo no devolvió el resumen".into())
+    } else {
+        Ok((text, usage))
+    }
+}
+
+/// Una petición de texto suelta, sin herramientas ni historial: devuelve la
+/// respuesta (recortada) y los tokens que costó.
+pub async fn one_shot(
+    provider: ProviderKind,
+    api_key: &str,
+    model: &str,
+    effort: Option<&str>,
+    instructions: &str,
+    prompt: String,
+) -> Result<(String, TokenUsage), String> {
     if provider == ProviderKind::ChatGpt {
-        return codex::complete_text(model, SUMMARY_INSTRUCTIONS, &prompt).await;
+        return codex::complete_text_with_effort(model, effort, instructions, &prompt).await;
     }
     let llm = create_provider(provider, api_key);
     llm.prepare().await;
     let mut stream = llm.chat_stream(ChatRequest {
         model: model.to_string(),
-        system: Some(SUMMARY_INSTRUCTIONS.to_string()),
+        system: Some(instructions.to_string()),
         messages: vec![ChatMessage {
             role: Role::User,
             parts: vec![ContentPart::Text(prompt)],
@@ -236,11 +255,56 @@ async fn summarize(
             StreamEvent::ToolCall(_) => {}
         }
     }
-    if text.trim().is_empty() {
-        Err("El modelo no devolvió el resumen".into())
+    Ok((text.trim().to_string(), usage))
+}
+
+const TITLE_INSTRUCTIONS: &str = "Escribe un título breve (de 2 a 6 palabras) para esta \
+    conversación, en el mismo idioma que el usuario. Responde sólo con el título: sin \
+    comillas, sin punto final y sin explicaciones.";
+
+/// Título corto para una conversación a partir de su primer intercambio.
+pub async fn suggest_title(
+    provider: ProviderKind,
+    api_key: &str,
+    model: &str,
+    question: &str,
+    answer: &str,
+) -> Result<(String, TokenUsage), String> {
+    let cut = |text: &str, max: usize| text.chars().take(max).collect::<String>();
+    let prompt = format!(
+        "Usuario:\n{}\n\nAsistente:\n{}",
+        cut(question, 1200),
+        cut(answer, 600)
+    );
+    let (text, usage) =
+        one_shot(provider, api_key, model, Some("low"), TITLE_INSTRUCTIONS, prompt).await?;
+    let title = clean_title(&text);
+    if title.is_empty() {
+        Err("El modelo no devolvió un título".into())
     } else {
-        Ok((text.trim().to_string(), usage))
+        Ok((title, usage))
     }
+}
+
+/// Primera línea, sin comillas, prefijos ni punto final, y como mucho 60 caracteres.
+fn clean_title(raw: &str) -> String {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = line
+        .strip_prefix("Título:")
+        .or_else(|| line.strip_prefix("Title:"))
+        .unwrap_or(line)
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”' | '*' | '`'))
+        .trim_end_matches('.')
+        .trim();
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60
+        && let Some(space) = title.rfind(' ')
+    {
+        title.truncate(space);
+    }
+    title
 }
 
 /// Resume la parte antigua de la conversación. Con `force` (botón «Compactar
@@ -320,6 +384,15 @@ pub async fn compact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_are_cleaned() {
+        assert_eq!(clean_title("\"Receta de paella valenciana.\""), "Receta de paella valenciana");
+        assert_eq!(clean_title("Título: **Viaje a Japón**\nOtra línea"), "Viaje a Japón");
+        assert_eq!(clean_title("\n\n# Plan de estudio\n"), "Plan de estudio");
+        let long = clean_title(&"palabra ".repeat(20));
+        assert!(long.chars().count() <= 60 && !long.ends_with(' '));
+    }
 
     #[test]
     fn usage_ratio_and_threshold() {

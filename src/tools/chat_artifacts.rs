@@ -178,6 +178,34 @@ pub fn save_generated_image(
     model: &str,
     output: &ImageOutput,
 ) -> Result<GeneratedImage, String> {
+    save_generated_image_with(
+        db,
+        images_dir,
+        prompt,
+        provider,
+        model,
+        output,
+        &ImageLineage::default(),
+    )
+}
+
+/// Datos extra de una imagen del Modo Imágenes: opciones, tanda y origen.
+#[derive(Debug, Clone, Default)]
+pub struct ImageLineage {
+    pub options_json: Option<String>,
+    pub batch_id: Option<String>,
+    pub parent_id: Option<String>,
+}
+
+pub fn save_generated_image_with(
+    db: &Db,
+    images_dir: &Path,
+    prompt: &str,
+    provider: ProviderKind,
+    model: &str,
+    output: &ImageOutput,
+    lineage: &ImageLineage,
+) -> Result<GeneratedImage, String> {
     let id = new_id();
     let file_name = format!(
         "{}_{}.{}",
@@ -198,6 +226,10 @@ pub fn save_generated_image(
         width: dimensions.map(|d| d.0),
         height: dimensions.map(|d| d.1),
         created_at: now(),
+        options_json: lineage.options_json.clone(),
+        batch_id: lineage.batch_id.clone(),
+        parent_id: lineage.parent_id.clone(),
+        favorite: false,
     };
     db.insert_generated_image(&image)?;
     Ok(image)
@@ -312,6 +344,8 @@ async fn generate_image(
             prompt: prompt.clone(),
             size,
             options: Default::default(),
+            references: Vec::new(),
+            mask: None,
         })
         .await?;
     let kind = target.provider.kind();

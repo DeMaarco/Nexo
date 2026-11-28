@@ -184,6 +184,69 @@ pub struct MessageBody {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Pasos del agente en este turno, en orden (Codex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<WorkStep>,
+    /// Última lista de tareas del agente en este turno (Codex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<SavedPlanItem>,
+    /// Duración del turno, si terminó.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// El usuario detuvo la respuesta antes de que terminara.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
+/// Qué tipo de paso dio el agente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    Think,
+    Note,
+    Read,
+    Search,
+    List,
+    Command,
+    Edit,
+    Web,
+    Tool,
+    Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    #[default]
+    Running,
+    Done,
+    Failed,
+}
+
+/// Un paso del agente: qué hizo, cuándo empezó (ms desde el inicio del turno),
+/// cuánto tardó y el detalle (salida de un comando, archivos tocados…).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub kind: StepKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub status: StepStatus,
+    #[serde(default)]
+    pub started_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Tarea de la lista del agente, tal como se guarda.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedPlanItem {
+    pub content: String,
+    /// `pending`, `in_progress` o `completed`.
+    pub status: String,
 }
 
 impl MessageBody {
@@ -196,6 +259,42 @@ impl MessageBody {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Texto del mensaje con un resumen de los pasos dados, para dárselo como
+    /// contexto a un modelo que no vio el turno (otro proveedor o un hilo nuevo).
+    pub fn context_text(&self) -> String {
+        let actions: Vec<String> = self
+            .steps
+            .iter()
+            .filter(|s| !matches!(s.kind, StepKind::Think | StepKind::Note))
+            .map(|s| {
+                let mark = match s.status {
+                    StepStatus::Done => "",
+                    StepStatus::Failed => " (falló)",
+                    StepStatus::Running => " (sin terminar)",
+                };
+                format!("- {}{mark}", s.title)
+            })
+            .collect();
+        let mut out = self.text.clone();
+        if !actions.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("[Acciones realizadas en este turno]\n");
+            out.push_str(&actions.join("\n"));
+            if self.elapsed_ms.is_none() && !self.stopped {
+                out.push_str("\n[El turno se interrumpió antes de terminar]");
+            }
+        }
+        if self.stopped {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("[El usuario detuvo esta respuesta antes de que terminara]");
+        }
+        out
     }
 
     pub fn from_json(raw: &str) -> Self {
@@ -295,6 +394,13 @@ pub struct GeneratedImage {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub created_at: String,
+    /// Opciones con que se generó (JSON clave → valor), para reutilizarlas.
+    pub options_json: Option<String>,
+    /// Tanda a la que pertenece (varias imágenes de una misma petición).
+    pub batch_id: Option<String>,
+    /// Imagen de la que parte (edición, variación o ampliación).
+    pub parent_id: Option<String>,
+    pub favorite: bool,
 }
 
 /// Resumen de los mensajes antiguos de una conversación compactada.

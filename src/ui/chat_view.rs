@@ -2,31 +2,37 @@
 //! tarjetas de artefactos (imágenes y gráficos nativos). El Modo Código reutiliza
 //! este panel de conversación con sus propias herramientas.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, Focusable, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, PathPromptOptions, Rgba, ScrollHandle, SharedString, Task, Window,
-    div, img, prelude::*, px, relative,
+    Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter,
+    ExternalPaths, Focusable,
+    HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    PathPromptOptions, Rgba, ScrollHandle, SharedString, StyledText, Task, Transformation, Window,
+    canvas, div, img, percentage, point, prelude::*, px, relative,
 };
 
 use crate::AppPaths;
 use crate::db::Db;
+use crate::db::search::{self, SearchHit};
 use crate::db::models::{
     Artifact, ArtifactKind, Attachment, AttachmentKind, ChatWorkspace, Conversation,
-    ConversationMode, ConversationSummary, Message, MessageBody, ProviderKind, Role,
+    ConversationMode, ConversationSummary, Message, MessageBody, ProviderKind, Role, StepKind,
+    StepStatus, WorkStep,
 };
 use crate::providers::context::{self, ContextUsage};
 use crate::providers::{
-    AgentConfig, AgentEvent, ApprovalKind, ApprovalRequest, DiffLine, PermissionMode, PlanItem,
-    PlanStatus, ToolExecutor, run_agent,
+    AgentConfig, AgentEvent, ApprovalKind, ApprovalRequest, Cancel, DiffLine, PermissionMode,
+    PlanItem, PlanStatus, ToolExecutor, run_agent,
 };
 use crate::tools::chat_artifacts::{ChartSpec, ChatToolExecutor, export_chart};
 use crate::ui::app_shell::{
-    ModelCatalog, ModelSelection, ModelUse, PermissionPicked, PermissionPicker, TextInput, TextSubmitted, icon,
+    ModelCatalog, ModelSelection, ModelUse, Pasted, PermissionPicked, PermissionPicker, TextInput, TextSubmitted, icon,
     icon_button, icon_glyph, panel_header, popup_layer, theme, tooltip,
 };
 use crate::ui::chart_canvas::render_chart;
@@ -48,6 +54,10 @@ const PERMISSIONS_KEY: &str = "code.permissions";
 pub enum ChatViewEvent {
     Approval(ApprovalRequest),
     CommandOutput { command: String, output: String },
+    /// Comando del harness con salida en vivo (inicio, fragmentos y final).
+    CommandStarted { id: String, command: String },
+    CommandChunk { id: String, text: String },
+    CommandFinished { id: String, output: String },
     /// El agente terminó el turno.
     Finished,
 }
@@ -113,6 +123,36 @@ pub struct ChatView {
     awaiting_call: Option<String>,
     /// Tarjetas de herramientas desplegadas.
     expanded_tools: HashSet<String>,
+    /// Pasos del turno en curso (Codex) y el mensaje donde se guardan.
+    pending_steps: Vec<WorkStep>,
+    running_message: Option<String>,
+    /// Listas de pasos desplegadas (por mensaje) y pasos con el detalle abierto.
+    expanded_steps: HashSet<String>,
+    open_step_details: HashSet<String>,
+    /// Búsqueda en los chats: campo, consulta aplicada y resultados.
+    search_input: Entity<TextInput>,
+    search_query: String,
+    search_hits: Vec<SearchHit>,
+    search_pending: bool,
+    _search_task: Option<Task<()>>,
+    /// Mensaje al que desplazarse al abrir un resultado (y si ya se hizo).
+    scroll_target: Option<(String, Rc<Cell<bool>>)>,
+    /// Mensaje resaltado un momento tras abrir un resultado (con su número de vez).
+    flash: Option<(String, usize)>,
+    flash_seq: usize,
+    _flash_task: Option<Task<()>>,
+    /// Señal para detener el turno en curso.
+    cancel: Option<Cancel>,
+    /// Mensaje del usuario que se está editando y su campo.
+    editing: Option<String>,
+    edit_input: Entity<TextInput>,
+    /// Botón de copiar recién pulsado (muestra «Copiado» un momento).
+    copied: Option<String>,
+    _copied_task: Option<Task<()>>,
+    /// Conversaciones que aún esperan su título automático.
+    untitled: HashSet<String>,
+    /// Con qué se genera el título del turno en curso (proveedor, clave, modelo).
+    title_job: Option<(String, ProviderKind, String, String)>,
     _agent_task: Option<Task<()>>,
 }
 
@@ -134,12 +174,27 @@ impl ChatView {
             cx.notify()
         })
         .detach();
-        let input = cx.new(|cx| TextInput::new(cx, "Mensaje").chromeless());
+        let input = cx.new(|cx| TextInput::new(cx, "Mensaje").chromeless().accept_files());
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&input, |this, _, pasted: &Pasted, cx| this.paste(pasted, cx))
+            .detach();
+        let edit_input = cx.new(|cx| TextInput::new(cx, "Mensaje").chromeless());
+        cx.subscribe(&edit_input, |this, _, _: &TextSubmitted, cx| this.submit_edit(cx))
+            .detach();
         cx.observe(&TextSelection::global(cx), |_, _, cx| cx.notify())
             .detach();
         cx.subscribe(&input, |this, _, _: &TextSubmitted, cx| this.send(cx))
             .detach();
+        let search_input = cx.new(|cx| TextInput::new(cx, "Buscar chats").chromeless());
+        cx.observe(&search_input, |this: &mut Self, input, cx| {
+            let text = input.read(cx).text();
+            if text != this.search_query {
+                this.search_query = text;
+                this.schedule_search(true, cx);
+            }
+            cx.notify()
+        })
+        .detach();
         let workspace_input = cx.new(|cx| TextInput::new(cx, "Nombre del espacio"));
         cx.subscribe(&workspace_input, |this, _, _: &TextSubmitted, cx| {
             this.submit_workspace_name(cx)
@@ -236,6 +291,26 @@ impl ChatView {
             edit_diffs: HashMap::new(),
             awaiting_call: None,
             expanded_tools: HashSet::new(),
+            pending_steps: Vec::new(),
+            running_message: None,
+            expanded_steps: HashSet::new(),
+            open_step_details: HashSet::new(),
+            search_input,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_pending: false,
+            _search_task: None,
+            scroll_target: None,
+            flash: None,
+            flash_seq: 0,
+            _flash_task: None,
+            cancel: None,
+            editing: None,
+            edit_input,
+            copied: None,
+            _copied_task: None,
+            untitled: HashSet::new(),
+            title_job: None,
             _agent_task: None,
         };
         view.reload_conversations(cx);
@@ -514,6 +589,97 @@ impl ChatView {
             .global::<Db>()
             .conversations(self.mode, workspace.as_deref())
             .unwrap_or_default();
+        // Los resultados pueden haber cambiado (chat borrado, movido o nuevo).
+        if self.searching() {
+            self.schedule_search(false, cx);
+        }
+    }
+
+    // ------------------------------------------------------------- búsqueda
+
+    fn searching(&self) -> bool {
+        !self.search_query.trim().is_empty()
+    }
+
+    /// Lanza la búsqueda en segundo plano (`debounce`: espera a que se deje de escribir).
+    fn schedule_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        if !self.searching() {
+            self.search_hits.clear();
+            self.search_pending = false;
+            self._search_task = None;
+            cx.notify();
+            return;
+        }
+        let workspace = match self.mode {
+            ConversationMode::Chat => None,
+            ConversationMode::Code => match self.workspace_key() {
+                Some(path) => Some(path),
+                None => {
+                    self.search_hits.clear();
+                    return;
+                }
+            },
+        };
+        let db = cx.global::<Db>().clone();
+        let mode = self.mode;
+        let query = self.search_query.clone();
+        self.search_pending = true;
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+            }
+            let hits = cx
+                .background_executor()
+                .spawn(async move {
+                    db.search_conversations(mode, workspace.as_deref(), &query)
+                        .unwrap_or_default()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.search_hits = hits;
+                this.search_pending = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |input, cx| input.set_text("", cx));
+    }
+
+    /// Abre un resultado: cambia de espacio si hace falta, abre el chat y
+    /// lleva la vista al mensaje que coincide.
+    fn open_search_hit(&mut self, hit: SearchHit, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        self.move_menu = None;
+        if self.mode == ConversationMode::Chat
+            && hit.conversation.workspace_path != self.chat_workspace
+        {
+            self.select_workspace(hit.conversation.workspace_path.clone(), cx);
+        }
+        self.open_conversation(hit.conversation.id.clone(), cx);
+        let Some(message) = hit.message_id else {
+            return;
+        };
+        self.scroll_target = Some((message.clone(), Rc::new(Cell::new(false))));
+        self.flash_seq += 1;
+        self.flash = Some((message, self.flash_seq));
+        let seq = self.flash_seq;
+        self._flash_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2400))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.flash.as_ref().is_some_and(|(_, s)| *s == seq) {
+                    this.flash = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn reload_messages(&mut self, cx: &mut Context<Self>) {
@@ -564,6 +730,7 @@ impl ChatView {
     }
 
     fn open_conversation(&mut self, id: String, cx: &mut Context<Self>) {
+        self.editing = None;
         self.current = Some(id);
         self.error = None;
         self.notice = None;
@@ -763,8 +930,52 @@ impl ChatView {
                     .as_ref()
                     .map(|p| p.read(cx).mode)
                     .unwrap_or_default();
-                crate::tools::code_harness::CodeToolExecutor::new(&root, permissions)
+                let allow_rules = crate::tools::code_harness::allow_rules(&db, &root);
+                crate::tools::code_harness::CodeToolExecutor::new(
+                    &root,
+                    crate::tools::code_harness::CodeOptions {
+                        permissions,
+                        allow_rules,
+                        access: self.model_access(cx),
+                    },
+                )
             }
+        }
+    }
+
+    /// Modelo elegido en esta sección, para el subagente o respuestas sueltas.
+    pub fn model_access(&self, cx: &App) -> Option<crate::tools::explore::ModelAccess> {
+        let (provider, api_key, model) = self.selection.read(cx).resolve(cx).ok()?;
+        Some(crate::tools::explore::ModelAccess {
+            db: cx.global::<Db>().clone(),
+            provider,
+            api_key,
+            model,
+        })
+    }
+
+    /// Añade `@ruta` al mensaje que se está escribiendo.
+    pub fn insert_mention(&mut self, relative: &str, cx: &mut Context<Self>) {
+        let current = self.input.read(cx).text();
+        let separator = if current.is_empty() || current.ends_with(' ') {
+            ""
+        } else {
+            " "
+        };
+        let text = format!("{current}{separator}@{relative} ");
+        self.input.update(cx, |input, cx| input.set_text(text, cx));
+        cx.notify();
+    }
+
+    /// Cambia el modo de permisos del Modo Código (p. ej. al aprobar un plan).
+    pub fn set_permission_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
+        if let Some(picker) = &self.permissions {
+            picker.update(cx, |picker, cx| {
+                picker.mode = mode;
+                cx.notify();
+            });
+            let _ = cx.global::<Db>().set_setting(PERMISSIONS_KEY, mode.as_str());
+            cx.notify();
         }
     }
 
@@ -781,21 +992,8 @@ impl ChatView {
             cx.notify();
             return;
         }
-        let (provider, api_key, model) = match self.selection.read(cx).resolve(cx) {
-            Ok(v) => v,
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-                return;
-            }
-        };
-        let executor = match self.make_executor(cx) {
-            Ok(e) => e,
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-                return;
-            }
+        let Some(run) = self.prepare_run(cx) else {
+            return;
         };
         let db = cx.global::<Db>().clone();
 
@@ -808,6 +1006,7 @@ impl ChatView {
             text.clone()
         };
         let title: String = title_source.chars().take(48).collect();
+        let first_message = self.current.is_none() || self.messages.is_empty();
         let conversation_id = match self.current.clone() {
             Some(id) => {
                 if self.messages.is_empty() {
@@ -832,6 +1031,11 @@ impl ChatView {
                 }
             },
         };
+        // El título provisional es el inicio del mensaje; al terminar la primera
+        // respuesta, el modelo propone uno mejor.
+        if first_message && !text.is_empty() {
+            self.untitled.insert(conversation_id.clone());
+        }
 
         let message = match db.insert_message(
             &conversation_id,
@@ -856,8 +1060,43 @@ impl ChatView {
             );
         }
         self.input.update(cx, |input, cx| input.set_text("", cx));
+        self.start_run(conversation_id, run, cx);
+    }
+
+    /// Modelo, clave y herramientas para un turno; si falta algo, lo muestra.
+    fn prepare_run(&mut self, cx: &mut Context<Self>) -> Option<PreparedRun> {
+        let resolved = self.selection.read(cx).resolve(cx);
+        let run = resolved.and_then(|(provider, api_key, model)| {
+            let executor = self.make_executor(cx)?;
+            Ok(PreparedRun {
+                provider,
+                api_key,
+                model,
+                executor,
+            })
+        });
+        match run {
+            Ok(run) => Some(run),
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    /// Lanza el turno del agente sobre la conversación tal como está guardada.
+    fn start_run(&mut self, conversation_id: String, run: PreparedRun, cx: &mut Context<Self>) {
+        let PreparedRun {
+            provider,
+            api_key,
+            model,
+            executor,
+        } = run;
+        let db = cx.global::<Db>().clone();
         self.current = Some(conversation_id.clone());
         self.running_conversation = Some(conversation_id.clone());
+        self.editing = None;
         self.pending_text.clear();
         self.pending_progress = None;
         self.error = None;
@@ -865,6 +1104,12 @@ impl ChatView {
         self.reload_conversations(cx);
         self.reload_messages(cx);
 
+        self.title_job = self
+            .untitled
+            .contains(&conversation_id)
+            .then(|| (conversation_id.clone(), provider, api_key.clone(), model.clone()));
+        let cancel = Cancel::default();
+        self.cancel = Some(cancel.clone());
         let (tx, rx) = async_channel::unbounded();
         self.running_model = Some((provider, model.clone()));
         self.activity = Some("Pensando…".into());
@@ -879,6 +1124,7 @@ impl ChatView {
             effort: self.selection.read(cx).effort.clone(),
             mode: self.mode,
             context_window: self.context_window(cx),
+            cancel,
         };
         crate::tokio_handle(cx).spawn(run_agent(config, executor, tx));
         self._agent_task = Some(cx.spawn(async move |this, cx| {
@@ -892,6 +1138,214 @@ impl ChatView {
             }
         }));
         cx.notify();
+    }
+
+    /// Detiene el turno en curso; lo recibido hasta ahora se guarda.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+            self.activity = Some("Deteniendo…".into());
+            cx.notify();
+        }
+    }
+
+    /// Vuelve a generar la respuesta a un mensaje del usuario, con el modelo
+    /// elegido ahora; con `new_text`, reescribe antes ese mensaje. Lo posterior
+    /// a él se borra.
+    fn rerun_from(&mut self, message_id: String, new_text: Option<String>, cx: &mut Context<Self>) {
+        if self.is_running() {
+            return;
+        }
+        let Some(conversation_id) = self.current.clone() else {
+            return;
+        };
+        let Some(message) = self.messages.iter().find(|m| m.id == message_id).cloned() else {
+            return;
+        };
+        let Some(run) = self.prepare_run(cx) else {
+            return;
+        };
+        let db = cx.global::<Db>().clone();
+        if let Some(text) = new_text {
+            let mut body = message.body.clone();
+            body.text = text.clone();
+            if let Err(e) = db.update_message_body(&message.id, &body) {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+            // Si es el primer mensaje, el título se rehace con el nuevo texto.
+            let first = self.messages.iter().find(|m| m.role == Role::User);
+            if first.is_some_and(|m| m.id == message.id) && !text.is_empty() {
+                let _ = db.rename_conversation(
+                    &conversation_id,
+                    &text.chars().take(48).collect::<String>(),
+                );
+                self.untitled.insert(conversation_id.clone());
+            }
+        }
+        if let Err(e) = db.rewind_after(&conversation_id, &message.id) {
+            self.error = Some(e);
+            cx.notify();
+            return;
+        }
+        self.start_run(conversation_id, run, cx);
+    }
+
+    /// Regenera el turno del agente que termina en `message_id`.
+    fn regenerate(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.messages.iter().position(|m| m.id == message_id) else {
+            return;
+        };
+        if let Some(user) = self.messages[..pos].iter().rev().find(|m| m.role == Role::User) {
+            self.rerun_from(user.id.clone(), None, cx);
+        }
+    }
+
+    fn start_edit(&mut self, message_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .messages
+            .iter()
+            .find(|m| m.id == message_id)
+            .map(|m| m.body.text.clone())
+        else {
+            return;
+        };
+        self.edit_input.update(cx, |input, cx| input.set_text(text, cx));
+        window.focus(&self.edit_input.focus_handle(cx));
+        self.editing = Some(message_id);
+        cx.notify();
+    }
+
+    fn submit_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(message_id) = self.editing.clone() else {
+            return;
+        };
+        let text = self.edit_input.read(cx).text().trim().to_string();
+        let has_attachments = self.attachments.get(&message_id).is_some_and(|a| !a.is_empty());
+        if text.is_empty() && !has_attachments {
+            return;
+        }
+        self.rerun_from(message_id, Some(text), cx);
+    }
+
+    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        cx.notify();
+    }
+
+    /// Copia un texto y marca el botón como «Copiado» un momento.
+    fn copy_text(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = Some(key.clone());
+        self._copied_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            this.update(cx, |this, cx| {
+                if this.copied.as_deref() == Some(key.as_str()) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------- pegar y soltar
+
+    fn paste(&mut self, pasted: &Pasted, cx: &mut Context<Self>) {
+        match pasted {
+            Pasted::Paths(paths) => {
+                for path in paths {
+                    self.add_attachment_path(path, cx);
+                }
+            }
+            Pasted::Image(image) => {
+                let extension = match image.format {
+                    gpui::ImageFormat::Png => "png",
+                    gpui::ImageFormat::Jpeg => "jpg",
+                    gpui::ImageFormat::Gif => "gif",
+                    gpui::ImageFormat::Webp => "webp",
+                    gpui::ImageFormat::Bmp => "bmp",
+                    _ => {
+                        self.error = Some("Ese formato de imagen no se puede adjuntar".into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                match write_pasted_image(&image.bytes, extension) {
+                    Ok(path) => {
+                        self.add_attachment_path(&path, cx);
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                        cx.notify();
+                    }
+                }
+            }
+            // Capturas de pantalla en mapa de bits: GPUI no las lee, Windows sí.
+            Pasted::Unknown => {
+                let task = crate::tokio_handle(cx).spawn_blocking(clipboard_bitmap_to_png);
+                cx.spawn(async move |this, cx| {
+                    let Ok(Some(path)) = task.await else {
+                        return;
+                    };
+                    this.update(cx, |this, cx| {
+                        this.add_attachment_path(&path, cx);
+                        let _ = std::fs::remove_file(path);
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- títulos
+
+    /// Pide al modelo un título corto a partir del primer intercambio.
+    fn generate_title(
+        &mut self,
+        (conversation_id, provider, api_key, model): (String, ProviderKind, String, String),
+        cx: &mut Context<Self>,
+    ) {
+        let db = cx.global::<Db>().clone();
+        let messages = db.messages(&conversation_id).unwrap_or_default();
+        let Some(question) = messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.body.text.clone())
+            .filter(|t| !t.trim().is_empty())
+        else {
+            return;
+        };
+        let answer = messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .map(|m| m.body.text.trim())
+            .find(|t| !t.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        let task = crate::tokio_handle(cx).spawn(async move {
+            context::suggest_title(provider, &api_key, &model, &question, &answer)
+                .await
+                .map(|result| (result, model))
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(((title, usage), model))) = task.await else {
+                return;
+            };
+            let _ = db.record_usage(provider, &model, "title", Some(&conversation_id), &usage);
+            if db.rename_conversation(&conversation_id, &title).is_ok() {
+                this.update(cx, |this, cx| {
+                    this.reload_conversations(cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn handle_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
@@ -936,8 +1390,29 @@ impl ChatView {
                     self.plan_open = true;
                 }
             }
+            AgentEvent::Steps { message_id, steps } => {
+                let grew = steps.len() > self.pending_steps.len();
+                self.running_message = Some(message_id);
+                self.pending_steps = steps;
+                if showing_run && grew {
+                    self.scroll.scroll_to_bottom();
+                }
+            }
             AgentEvent::Compacted => {
                 self.notice = Some("Contexto compactado: la parte antigua se ha resumido".into());
+            }
+            AgentEvent::CommandStarted { id, command } => {
+                cx.emit(ChatViewEvent::CommandStarted { id, command })
+            }
+            AgentEvent::CommandChunk { id, text } => {
+                cx.emit(ChatViewEvent::CommandChunk { id, text })
+            }
+            AgentEvent::CommandFinished { id, output } => {
+                cx.emit(ChatViewEvent::CommandFinished { id, output })
+            }
+            AgentEvent::PermissionChanged(mode) => {
+                self.set_permission_mode(mode, cx);
+                self.notice = Some(format!("Plan aprobado: modo {}", mode.label()));
             }
             AgentEvent::EditApplied { call_id, diff } => {
                 self.edit_diffs.insert(call_id, diff);
@@ -947,6 +1422,14 @@ impl ChatView {
             }
             AgentEvent::Error(error) => self.error = Some(error),
             AgentEvent::Finished => {
+                let stopped = self.cancel.take().is_some_and(|c| c.is_cancelled());
+                if let Some(job) = self.title_job.take()
+                    && !stopped
+                    && self.error.is_none()
+                {
+                    self.untitled.remove(&job.0);
+                    self.generate_title(job, cx);
+                }
                 self.running_conversation = None;
                 self.activity = None;
                 self.run_started = None;
@@ -954,6 +1437,8 @@ impl ChatView {
                 self.awaiting_call = None;
                 self.pending_text.clear();
                 self.pending_progress = None;
+                self.pending_steps.clear();
+                self.running_message = None;
                 self.reload_conversations(cx);
                 if showing_run {
                     self.reload_messages(cx);
@@ -1527,7 +2012,207 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_conversation_list(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_search_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let focused = self.search_input.focus_handle(cx).is_focused(window);
+        let has_text = !self.search_query.is_empty();
+        div().flex_shrink_0().flex().px(px(6.)).pt(px(6.)).pb(px(2.)).child(
+            div()
+                .id("chat-search")
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .pl(px(8.))
+                .pr(px(3.))
+                .rounded(px(theme::RADIUS))
+                .border_1()
+                .border_color(if focused {
+                    theme::accent()
+                } else {
+                    theme::border()
+                })
+                .bg(theme::rail())
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.clear_search(cx);
+                    }
+                }))
+                .child(icon_glyph(
+                    icon::SEARCH,
+                    13.,
+                    if focused || has_text {
+                        theme::muted()
+                    } else {
+                        theme::faint()
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(13.))
+                        .child(self.search_input.clone()),
+                )
+                .when(has_text, |d| {
+                    d.child(
+                        icon_button(
+                            "chat-search-clear",
+                            icon::CLOSE,
+                            cx.listener(|this, _, _, cx| this.clear_search(cx)),
+                        )
+                        .size(px(20.))
+                        .tooltip(tooltip("Borrar búsqueda (Esc)")),
+                    )
+                }),
+        )
+    }
+
+    /// Texto de una línea con las palabras buscadas resaltadas.
+    fn highlighted(text: &str, terms: &[String], strong: bool) -> StyledText {
+        let style = HighlightStyle {
+            color: Some(theme::text().into()),
+            background_color: Some(theme::tint(theme::accent(), 0.28).into()),
+            font_weight: strong.then_some(gpui::FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let ranges = search::highlights(text, terms)
+            .into_iter()
+            .map(|r| (r, style))
+            .collect::<Vec<_>>();
+        StyledText::new(SharedString::from(text.to_string())).with_highlights(ranges)
+    }
+
+    fn render_search_hit(
+        &self,
+        index: usize,
+        hit: &SearchHit,
+        terms: &[String],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let conversation = &hit.conversation;
+        let selected = self.current.as_deref() == Some(conversation.id.as_str());
+        // En el Modo Chat, el espacio del resultado si no es el abierto.
+        let place = (self.mode == ConversationMode::Chat
+            && conversation.workspace_path != self.chat_workspace)
+            .then(|| {
+                conversation
+                    .workspace_path
+                    .as_ref()
+                    .and_then(|id| self.chat_workspaces.iter().find(|w| &w.id == id))
+                    .map(|w| w.name.clone())
+                    .unwrap_or_else(|| GENERAL_WORKSPACE.to_string())
+            });
+        let open = hit.clone();
+        div()
+            .id(SharedString::from(format!("search-hit-{index}")))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(theme::raised()))
+            .hover(|s| s.bg(theme::surface()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(if selected {
+                                theme::text()
+                            } else {
+                                theme::muted()
+                            })
+                            .child(Self::highlighted(&conversation.title, terms, true)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(theme::faint())
+                            .child(short_date(&conversation.created_at)),
+                    ),
+            )
+            .when(!hit.snippet.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(theme::faint())
+                        .line_clamp(2)
+                        .child(Self::highlighted(&hit.snippet, terms, false)),
+                )
+            })
+            .children(place.map(|name| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(11.))
+                    .text_color(theme::faint())
+                    .child(icon_glyph(icon::FOLDER, 11., theme::faint()))
+                    .child(div().min_w_0().truncate().child(name))
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_search_hit(open.clone(), cx)))
+            .into_any_element()
+    }
+
+    fn render_search_results(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let terms = search::terms(&self.search_query);
+        if self.search_hits.is_empty() {
+            let text = if self.search_pending {
+                "Buscando…".to_string()
+            } else {
+                format!("Sin resultados para «{}»", self.search_query.trim())
+            };
+            return vec![
+                div()
+                    .px(px(8.))
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(theme::faint())
+                    .child(text)
+                    .into_any_element(),
+            ];
+        }
+        let count = self.search_hits.len();
+        let mut rows = vec![
+            div()
+                .px(px(8.))
+                .pt(px(4.))
+                .pb(px(4.))
+                .text_size(px(11.))
+                .text_color(theme::faint())
+                .child(match count {
+                    1 => "1 chat".to_string(),
+                    n if n >= search::MAX_RESULTS => format!("{n}+ chats"),
+                    n => format!("{n} chats"),
+                })
+                .into_any_element(),
+        ];
+        rows.extend(
+            self.search_hits
+                .iter()
+                .enumerate()
+                .map(|(i, hit)| self.render_search_hit(i, hit, &terms, cx)),
+        );
+        rows
+    }
+
+    fn render_conversation_list(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let header = if self.mode == ConversationMode::Chat {
             self.render_workspaces(cx)
         } else {
@@ -1543,11 +2228,18 @@ impl ChatView {
                     .tooltip(tooltip("Nueva conversación")),
                 )
         };
-        let rows: Vec<AnyElement> = self
-            .conversations
-            .iter()
-            .map(|c| self.render_conversation_row(c, cx))
-            .collect();
+        let searching = self.searching();
+        let rows: Vec<AnyElement> = if searching {
+            self.render_search_results(cx)
+        } else {
+            self.conversations
+                .iter()
+                .map(|c| self.render_conversation_row(c, cx))
+                .collect()
+        };
+        let show_search = searching
+            || !self.conversations.is_empty()
+            || (self.mode == ConversationMode::Chat && !self.chat_workspaces.is_empty());
         let resizing = self.resize_drag.is_some();
         div()
             .relative()
@@ -1560,6 +2252,7 @@ impl ChatView {
             .border_r_1()
             .border_color(theme::border())
             .child(header)
+            .when(show_search, |d| d.child(self.render_search_bar(window, cx)))
             .child(
                 div()
                     .id("conversation-list")
@@ -2251,21 +2944,383 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// Registro de pasos del agente (Codex), en orden. En directo se muestra
+    /// abierto; en un mensaje terminado, plegado tras una línea de resumen.
+    fn render_steps(
+        &self,
+        key: &str,
+        steps: &[WorkStep],
+        elapsed_ms: Option<u64>,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = live || self.expanded_steps.contains(key);
+        let count = steps.len();
+        let failed = steps
+            .iter()
+            .filter(|s| s.status == StepStatus::Failed)
+            .count();
+        let mut summary = format!("{count} {}", if count == 1 { "paso" } else { "pasos" });
+        match (elapsed_ms, live) {
+            (_, true) => {}
+            (Some(ms), false) => summary.push_str(&format!(" · {}", fmt_ms(ms))),
+            (None, false) => summary.push_str(" · interrumpido"),
+        }
+        if failed > 0 && !live {
+            summary.push_str(&format!(
+                " · {failed} {}",
+                if failed == 1 { "fallido" } else { "fallidos" }
+            ));
+        }
+        let header_key = key.to_string();
+        let header = div()
+            .id(SharedString::from(format!("steps-head-{key}")))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(22.))
+            .text_size(px(12.))
+            .text_color(theme::faint())
+            .when(!live, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.text_color(theme::muted()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_steps.remove(&header_key) {
+                            this.expanded_steps.insert(header_key.clone());
+                        }
+                        cx.notify();
+                    }))
+            })
+            .child(icon_glyph(icon::LIST, 12., theme::faint()))
+            .child(summary)
+            .when(!live, |d| {
+                d.child(
+                    icon_glyph(icon::CHEVRON_DOWN, 9., theme::faint()).with_transformation(
+                        Transformation::rotate(percentage(if open { 0. } else { 0.75 })),
+                    ),
+                )
+            });
+        if !open {
+            return header.into_any_element();
+        }
+        let rows = steps.iter().enumerate().map(|(i, step)| {
+            let detail_key = format!("{key}:{i}");
+            let detail_open = self.open_step_details.contains(&detail_key);
+            let running = step.status == StepStatus::Running;
+            let marker = if running && live {
+                spinner(
+                    SharedString::from(format!("step-spin-{key}-{i}")),
+                    12.,
+                    theme::accent(),
+                )
+                .into_any_element()
+            } else if step.status == StepStatus::Failed || running {
+                icon_glyph(icon::WARNING, 12., theme::danger()).into_any_element()
+            } else {
+                icon_glyph(step_icon(step.kind), 12., theme::faint()).into_any_element()
+            };
+            let muted_kind = matches!(step.kind, StepKind::Think | StepKind::Note);
+            let duration = match step.duration_ms {
+                Some(ms) => Some(fmt_ms(ms)),
+                None if running && !live => Some("sin terminar".to_string()),
+                None => None,
+            };
+            let has_detail = step.detail.is_some();
+            let toggle_key = detail_key.clone();
+            let row = div()
+                .id(SharedString::from(format!("step-{key}-{i}")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_h(px(24.))
+                .px(px(6.))
+                .rounded(px(theme::RADIUS))
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .when(has_detail, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(theme::surface()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.open_step_details.remove(&toggle_key) {
+                                this.open_step_details.insert(toggle_key.clone());
+                            }
+                            cx.notify();
+                        }))
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(18.))
+                        .text_size(px(10.5))
+                        .font_family(theme::MONO)
+                        .text_color(theme::faint())
+                        .child(format!("{}", i + 1)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(marker),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if muted_kind {
+                            theme::faint()
+                        } else if running && live {
+                            theme::text()
+                        } else {
+                            theme::muted()
+                        })
+                        .when(step.kind == StepKind::Think, |d| d.italic())
+                        .child(step.title.clone()),
+                )
+                .children(duration.map(|duration| {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .font_family(theme::MONO)
+                        .text_color(theme::faint())
+                        .child(duration)
+                }))
+                .when(has_detail, |d| {
+                    d.child(
+                        icon_glyph(icon::CHEVRON_DOWN, 8., theme::faint()).with_transformation(
+                            // -0,25 vuelta = 0,75 (percentage exige 0..1 en debug).
+                            Transformation::rotate(percentage(if detail_open {
+                                0.
+                            } else {
+                                0.75
+                            })),
+                        ),
+                    )
+                });
+            let detail = step.detail.clone().filter(|_| detail_open).map(|detail| {
+                div()
+                    .id(SharedString::from(format!("step-detail-{key}-{i}")))
+                    .ml(px(46.))
+                    .mr(px(6.))
+                    .mb(px(4.))
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(theme::RADIUS))
+                    .bg(theme::rail())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .when(!muted_kind, |d| d.font_family(theme::MONO))
+                    .text_color(theme::muted())
+                    .child(selectable(
+                        SharedString::from(format!("step-text-{key}-{i}")),
+                        &new_group(),
+                        detail,
+                        Vec::new(),
+                        cx,
+                        |text| text.into_any_element(),
+                    ))
+            });
+            div().flex().flex_col().child(row).children(detail)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .pl(px(2.))
+                    .border_l_1()
+                    .border_color(theme::border())
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    /// Botón pequeño de la barra de acciones de un mensaje.
+    fn action_button(
+        &self,
+        id: String,
+        glyph: &'static str,
+        tip: &'static str,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(SharedString::from(id))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(24.))
+            .rounded(px(theme::RADIUS_SM))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::raised()))
+            .child(icon_glyph(glyph, 13., theme::faint()))
+            .tooltip(tooltip(tip))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .into_any_element()
+    }
+
+    /// Botón de copiar que muestra un ✓ un momento tras pulsarlo.
+    fn copy_button(&self, key: String, text: String, cx: &mut Context<Self>) -> AnyElement {
+        let copied = self.copied.as_deref() == Some(key.as_str());
+        let glyph = if copied { icon::CHECK } else { icon::RESTORE };
+        let tip = if copied { "Copiado" } else { "Copiar" };
+        let id = format!("btn-{key}");
+        self.action_button(
+            id,
+            glyph,
+            tip,
+            move |this, _, cx| this.copy_text(key.clone(), text.clone(), cx),
+            cx,
+        )
+    }
+
+    /// Fila de acciones bajo un mensaje: siempre visible en el último turno y,
+    /// en los demás, al pasar el ratón.
+    fn action_row(group: &SharedString, always: bool, buttons: Vec<AnyElement>) -> gpui::Div {
+        let group = group.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .h(px(24.))
+            .when(!always, move |d| {
+                d.opacity(0.).group_hover(group, |s| s.opacity(1.))
+            })
+            .children(buttons)
+    }
+
+    /// Editor en línea de un mensaje del usuario.
+    fn render_edit_box(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ready = !self.edit_input.read(cx).text().trim().is_empty();
+        let color = theme::provider_or_accent(self.selection.read(cx).provider);
+        div()
+            .w(relative(0.78))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(14.))
+            .pt(px(10.))
+            .pb(px(8.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(theme::border_strong())
+            .bg(theme::panel())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.cancel_edit(cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .text_size(px(15.))
+                    .line_height(px(24.))
+                    .child(self.edit_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(theme::faint())
+                            .child("Lo que viene después se sustituye por una respuesta nueva"),
+                    )
+                    .child(
+                        div()
+                            .id("edit-cancel")
+                            .px(px(10.))
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::RADIUS))
+                            .text_size(px(12.5))
+                            .text_color(theme::muted())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::raised()))
+                            .child("Cancelar")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("edit-send")
+                            .px(px(10.))
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(theme::RADIUS))
+                            .text_size(px(12.5))
+                            .bg(if ready { color } else { theme::raised() })
+                            .text_color(if ready { theme::on_accent() } else { theme::faint() })
+                            .when(ready, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
+                            .child("Enviar")
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_edit(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_message(
         &self,
         message: &Message,
         tool_results: &HashMap<&str, &str>,
+        turn_end: Option<&TurnEnd>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let provider = message.provider.as_deref().and_then(ProviderKind::parse);
+        let group = SharedString::from(format!("msg-group-{}", message.id));
+        // Editar y regenerar sólo en el Modo Chat: en Código no deshacen los
+        // cambios ya hechos en los archivos.
+        let can_rerun = self.mode == ConversationMode::Chat && !self.is_running();
         match message.role {
+            Role::User if self.editing.as_deref() == Some(message.id.as_str()) => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_end()
+                .child(self.render_edit_box(cx))
+                .into_any_element(),
             Role::User => {
                 let attachments = self
                     .attachments
                     .get(&message.id)
                     .cloned()
                     .unwrap_or_default();
+                let mut buttons = Vec::new();
+                if !message.body.text.is_empty() {
+                    buttons.push(self.copy_button(
+                        format!("user-{}", message.id),
+                        message.body.text.clone(),
+                        cx,
+                    ));
+                }
+                if can_rerun {
+                    let id = message.id.clone();
+                    buttons.push(self.action_button(
+                        format!("edit-{}", message.id),
+                        icon::RENAME,
+                        "Editar",
+                        move |this, window, cx| this.start_edit(id.clone(), window, cx),
+                        cx,
+                    ));
+                }
                 div()
+                    .group(group.clone())
                     .w_full()
                     .flex()
                     .flex_col()
@@ -2302,11 +3357,23 @@ impl ChatView {
                                 .children(attachments.iter().map(|a| self.render_attachment(a))),
                         )
                     })
+                    .when(!buttons.is_empty(), |d| {
+                        d.child(Self::action_row(&group, false, buttons).mb(px(-18.)))
+                    })
                     .into_any_element()
             }
             Role::Assistant => {
                 let artifacts = self.artifacts.get(&message.id).cloned().unwrap_or_default();
                 let mut body: Vec<AnyElement> = Vec::new();
+                if !message.body.steps.is_empty() {
+                    body.push(self.render_steps(
+                        &message.id,
+                        &message.body.steps,
+                        message.body.elapsed_ms,
+                        false,
+                        cx,
+                    ));
+                }
                 if !message.body.text.is_empty() {
                     body.push(render_markdown(
                         &message.body.text,
@@ -2345,7 +3412,45 @@ impl ChatView {
                 for artifact in &artifacts {
                     body.push(self.render_artifact(artifact, cx));
                 }
-                Self::assistant_frame(provider, message.model.clone(), body)
+                if let Some(end) = turn_end {
+                    let mut buttons = Vec::new();
+                    if !end.text.is_empty() {
+                        buttons.push(self.copy_button(
+                            format!("reply-{}", message.id),
+                            end.text.clone(),
+                            cx,
+                        ));
+                    }
+                    if can_rerun {
+                        let id = message.id.clone();
+                        buttons.push(self.action_button(
+                            format!("regen-{}", message.id),
+                            icon::REFRESH,
+                            "Regenerar con el modelo elegido",
+                            move |this, _, cx| this.regenerate(&id, cx),
+                            cx,
+                        ));
+                    }
+                    let mut row = Self::action_row(&group, end.last || end.stopped, buttons);
+                    if end.stopped {
+                        row = row.child(
+                            div()
+                                .ml(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(11.5))
+                                .text_color(theme::faint())
+                                .child(icon_glyph(icon::STOP, 11., theme::faint()))
+                                .child("Detenida"),
+                        );
+                    }
+                    body.push(row.mt(px(-8.)).into_any_element());
+                }
+                div()
+                    .group(group)
+                    .child(Self::assistant_frame(provider, message.model.clone(), body))
+                    .into_any_element()
             }
             Role::Tool => {
                 let preview: String = message.body.text.chars().take(400).collect();
@@ -2535,7 +3640,37 @@ impl ChatView {
                             .children(self.render_context_gauge(cx))
                             .child(self.usage.clone()),
                             )
-                            .child(
+                            .child(if running {
+                                let stopping =
+                                    self.cancel.as_ref().is_some_and(|c| c.is_cancelled());
+                                div()
+                                    .id("stop")
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(30.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .bg(theme::surface())
+                                    .when(!stopping, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.bg(theme::raised()))
+                                            .active(|s| s.opacity(0.75))
+                                    })
+                                    .child(icon_glyph(
+                                        icon::SQUARE,
+                                        12.,
+                                        if stopping { theme::faint() } else { theme::text() },
+                                    ))
+                                    .tooltip(tooltip(if stopping {
+                                        "Deteniendo…"
+                                    } else {
+                                        "Detener"
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                            } else {
                                 div()
                                     .id("send")
                                     .flex()
@@ -2559,13 +3694,9 @@ impl ChatView {
                                             theme::faint()
                                         },
                                     ))
-                                    .tooltip(tooltip(if running {
-                                        "Generando…"
-                                    } else {
-                                        "Enviar"
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
-                            ),
+                                    .tooltip(tooltip("Enviar"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
+                            }),
                     ),
             )
     }
@@ -2579,7 +3710,7 @@ fn short_date(rfc3339: &str) -> String {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let showing_run = self.current.is_some() && self.current == self.running_conversation;
         let all_messages = self.messages.clone();
         // Resultados de herramientas emparejados con su llamada: se muestran
@@ -2596,6 +3727,10 @@ impl Render for ChatView {
                 call_ids.contains(id).then_some((id, m.body.text.as_str()))
             })
             .collect();
+        let turn_ends = turn_ends(
+            &all_messages,
+            showing_run.then_some(self.running_message.as_deref()).flatten(),
+        );
         // Posición del último mensaje resumido: el separador va justo después.
         let summary_end = self.summary.as_ref().and_then(|s| {
             all_messages
@@ -2605,6 +3740,10 @@ impl Render for ChatView {
         let mut messages: Vec<AnyElement> = Vec::new();
         let mut divider_done = summary_end.is_none();
         for (i, m) in all_messages.iter().enumerate() {
+            // El mensaje que el agente está escribiendo se muestra en directo abajo.
+            if showing_run && self.running_message.as_deref() == Some(m.id.as_str()) {
+                continue;
+            }
             if m.role == Role::Tool
                 && m.body
                     .tool_call_id
@@ -2617,9 +3756,56 @@ impl Render for ChatView {
                 divider_done = true;
                 messages.push(self.render_summary_divider(cx));
             }
+            let mut item = div().w_full().relative();
+            // Resultado de búsqueda recién abierto: un fondo que se desvanece.
+            if let Some((_, seq)) = self.flash.as_ref().filter(|(id, _)| id == &m.id) {
+                item = item.child(
+                    div()
+                        .absolute()
+                        .top(px(-8.))
+                        .bottom(px(-8.))
+                        .left(px(-12.))
+                        .right(px(-12.))
+                        .rounded(px(theme::RADIUS_LG))
+                        .bg(theme::tint(theme::accent(), 0.16))
+                        .with_animation(
+                            SharedString::from(format!("search-flash-{seq}")),
+                            Animation::new(Duration::from_millis(2200)),
+                            |el, t| el.opacity(if t < 0.45 { 1. } else { (1. - t) / 0.55 }),
+                        ),
+                );
+            }
+            // Y la vista se desplaza hasta él en cuanto se conoce su posición.
+            if let Some((_, done)) = self
+                .scroll_target
+                .as_ref()
+                .filter(|(id, done)| id == &m.id && !done.get())
+            {
+                let handle = self.scroll.clone();
+                let done = done.clone();
+                item = item.child(
+                    canvas(
+                        move |bounds, window, _| {
+                            if done.replace(true) {
+                                return;
+                            }
+                            let viewport = handle.bounds();
+                            let offset = handle.offset();
+                            let delta = bounds.origin.y - viewport.origin.y - px(44.);
+                            handle.set_offset(point(offset.x, offset.y - delta));
+                            window.refresh();
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                );
+            }
             messages.push(
                 enter(
-                    div().w_full().child(self.render_message(m, &tool_results, cx)),
+                    item.child(self.render_message(m, &tool_results, turn_ends.get(&m.id), cx)),
                     SharedString::from(format!("msg-in-{}", m.id)),
                     6.,
                 )
@@ -2647,6 +3833,9 @@ impl Render for ChatView {
             .children(messages)
             .when(showing_run, |d| {
                 let mut body: Vec<AnyElement> = Vec::new();
+                if !self.pending_steps.is_empty() {
+                    body.push(self.render_steps("live", &self.pending_steps, None, true, cx));
+                }
                 if let Some(progress) = &self.pending_progress {
                     body.push(Self::render_progress(progress));
                 }
@@ -2709,14 +3898,24 @@ impl Render for ChatView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.end_resize(cx)),
             )
-            .child(self.render_conversation_list(cx))
+            .child(self.render_conversation_list(window, cx))
             .child(
                 div()
+                    .id("chat-drop")
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
                     .flex_col()
+                    // Archivos soltados desde el Explorador: se adjuntan.
+                    .drag_over::<ExternalPaths>(|style, _, _, _| {
+                        style.bg(theme::tint(theme::accent(), 0.06))
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        for path in paths.paths() {
+                            this.add_attachment_path(path, cx);
+                        }
+                    }))
                     .child(thread)
                     .children(self.render_plan(cx))
                     .child(self.render_composer(cx)),
@@ -2724,15 +3923,153 @@ impl Render for ChatView {
     }
 }
 
+/// Último mensaje del agente en un turno: ahí va la barra de acciones.
+struct TurnEnd {
+    /// Texto de todo el turno (puede repartirse entre varios mensajes).
+    text: String,
+    /// Es el último turno de la conversación.
+    last: bool,
+    stopped: bool,
+}
+
+/// Fin de cada turno del agente, por id de su último mensaje. Un turno va de
+/// un mensaje del usuario al siguiente; `running` (el que se escribe ahora) no
+/// cuenta.
+fn turn_ends(messages: &[Message], running: Option<&str>) -> HashMap<String, TurnEnd> {
+    let mut ends = HashMap::new();
+    let mut texts: Vec<&str> = Vec::new();
+    let mut last_assistant: Option<&Message> = None;
+    let mut close = |texts: &mut Vec<&str>, last: Option<&Message>, is_last: bool| {
+        if let Some(message) = last.filter(|m| Some(m.id.as_str()) != running) {
+            ends.insert(
+                message.id.clone(),
+                TurnEnd {
+                    text: texts.join("\n\n"),
+                    last: is_last,
+                    stopped: message.body.stopped,
+                },
+            );
+        }
+        texts.clear();
+    };
+    for message in messages {
+        match message.role {
+            Role::User => {
+                close(&mut texts, last_assistant.take(), false);
+            }
+            Role::Assistant => {
+                let text = message.body.text.trim();
+                if !text.is_empty() {
+                    texts.push(text);
+                }
+                last_assistant = Some(message);
+            }
+            _ => {}
+        }
+    }
+    close(&mut texts, last_assistant, true);
+    ends
+}
+
+/// Lo necesario para lanzar un turno.
+struct PreparedRun {
+    provider: ProviderKind,
+    api_key: String,
+    model: String,
+    executor: Arc<dyn ToolExecutor>,
+}
+
+/// Carpeta temporal para lo pegado antes de copiarlo a los adjuntos.
+fn paste_dir() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("nexo-pegado");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("No se pudo preparar la imagen: {e}"))?;
+    Ok(dir)
+}
+
+fn paste_name(extension: &str) -> String {
+    format!(
+        "imagen-pegada-{}.{extension}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    )
+}
+
+/// Guarda una imagen pegada en un archivo temporal para adjuntarla.
+fn write_pasted_image(bytes: &[u8], extension: &str) -> Result<PathBuf, String> {
+    let path = paste_dir()?.join(paste_name(extension));
+    std::fs::write(&path, bytes).map_err(|e| format!("No se pudo guardar la imagen: {e}"))?;
+    Ok(path)
+}
+
+/// Guarda como PNG la imagen del portapapeles de Windows (p. ej. una captura con
+/// Impr Pant, que va como mapa de bits). `None` si no hay imagen.
+fn clipboard_bitmap_to_png() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let path = paste_dir().ok()?.join(paste_name("png"));
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             $i = [System.Windows.Forms.Clipboard]::GetImage(); \
+             if ($i) {{ $i.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png) }}",
+            path.to_string_lossy().replace('\'', "''")
+        );
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status()
+            .ok()?;
+        (status.success() && path.is_file()).then_some(path)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Última lista de tareas del harness (llamada a `update_todos`) en el historial.
 fn plan_from_history(messages: &[Message]) -> Option<Vec<PlanItem>> {
-    messages
-        .iter()
-        .rev()
-        .flat_map(|m| m.body.tool_calls.iter().rev())
-        .find(|call| call.name == "update_todos")
-        .map(|call| crate::tools::code_harness::parse_todos(&call.arguments))
-        .filter(|plan| !plan.is_empty())
+    // La más reciente: una llamada a `update_todos` o el plan guardado de Codex.
+    for message in messages.iter().rev() {
+        if !message.body.plan.is_empty() {
+            return Some(message.body.plan.iter().map(PlanItem::from_saved).collect());
+        }
+        if let Some(call) = message
+            .body
+            .tool_calls
+            .iter()
+            .rev()
+            .find(|call| call.name == "update_todos")
+        {
+            let plan = crate::tools::code_harness::parse_todos(&call.arguments);
+            return (!plan.is_empty()).then_some(plan);
+        }
+    }
+    None
+}
+
+/// Duración de un paso: 0,4 s, 12 s, 1 min 05 s.
+fn fmt_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("0,{} s", (ms / 100).max(1))
+    } else if ms < 10_000 {
+        format!("{},{} s", ms / 1000, (ms % 1000) / 100)
+    } else {
+        fmt_elapsed(ms / 1000)
+    }
+}
+
+fn step_icon(kind: StepKind) -> &'static str {
+    match kind {
+        StepKind::Think => icon::EFFORT,
+        StepKind::Note => icon::SPARKLE,
+        StepKind::Read => icon::FILE,
+        StepKind::Search | StepKind::Web => icon::SEARCH,
+        StepKind::List => icon::FOLDER,
+        StepKind::Command => icon::TERMINAL,
+        StepKind::Edit => icon::RENAME,
+        StepKind::Tool => icon::TOOL,
+        StepKind::Image => icon::IMAGE,
+    }
 }
 
 /// Tiempo transcurrido: 8 s, 1 min 05 s.
@@ -2777,7 +4114,72 @@ fn fmt_tokens(tokens: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::fmt_tokens;
+    use super::{fmt_tokens, turn_ends};
+    use crate::db::models::{Message, MessageBody, Role};
+    use crate::ui::app_shell::pasted_paths;
+
+    fn message(id: &str, role: Role, text: &str) -> Message {
+        Message {
+            id: id.into(),
+            conversation_id: "c".into(),
+            role,
+            body: MessageBody::text(text),
+            provider: None,
+            model: None,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn turn_end_is_the_last_reply_before_the_next_question() {
+        let mut stopped = message("a3", Role::Assistant, "Corta");
+        stopped.body.stopped = true;
+        let messages = vec![
+            message("u1", Role::User, "Hola"),
+            message("a1", Role::Assistant, "Voy a buscar"),
+            message("t1", Role::Tool, "resultado"),
+            message("a2", Role::Assistant, "Aquí está"),
+            message("u2", Role::User, "Otra"),
+            stopped,
+        ];
+        let ends = turn_ends(&messages, None);
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends["a2"].text, "Voy a buscar\n\nAquí está");
+        assert!(!ends["a2"].last);
+        assert!(ends["a3"].last && ends["a3"].stopped);
+        // El mensaje que se está escribiendo no tiene barra todavía.
+        assert!(!turn_ends(&messages, Some("a3")).contains_key("a3"));
+    }
+
+    #[test]
+    fn stopped_replies_tell_the_model_they_were_cut() {
+        let mut body = MessageBody::text("Empezaba a explicar");
+        body.stopped = true;
+        assert_eq!(
+            body.context_text(),
+            "Empezaba a explicar\n[El usuario detuvo esta respuesta antes de que terminara]"
+        );
+        let json = body.to_json();
+        assert!(MessageBody::from_json(&json).stopped);
+        assert!(!MessageBody::text("ok").to_json().contains("stopped"));
+    }
+
+    #[test]
+    fn pasted_text_becomes_files_only_if_all_exist() {
+        let dir = std::env::temp_dir().join("nexo-paste-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.png");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let (a_str, b_str) = (a.to_string_lossy(), b.to_string_lossy());
+        assert_eq!(pasted_paths(&format!("\"{a_str}\"")), vec![a.clone()]);
+        assert_eq!(pasted_paths(&format!("{a_str}{b_str}")), vec![a.clone(), b.clone()]);
+        assert_eq!(pasted_paths(&format!("{a_str}\r\n{b_str}")), vec![a.clone(), b]);
+        assert!(pasted_paths("hola mundo").is_empty());
+        assert!(pasted_paths(&format!("mira {a_str}")).is_empty());
+        assert!(pasted_paths(&format!("{a_str}C:\\no-existe.txt")).is_empty());
+    }
 
     #[test]
     fn token_counts_read_naturally() {
