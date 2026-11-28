@@ -19,7 +19,9 @@ mod ui {
     pub mod code_widgets;
     pub mod images_view;
     pub mod markdown;
+    pub mod selection;
     pub mod settings_view;
+    pub mod spending_view;
     pub mod usage;
     pub mod weather_card;
 }
@@ -117,6 +119,7 @@ fn main() {
             cx.set_global(db);
             cx.set_global(TokioRuntime(Some(Arc::new(runtime))));
             bind_text_input_keys(cx);
+            ui::selection::init(cx);
             let catalog = cx.new(|_| ModelCatalog::default());
             cx.set_global(CatalogHandle(catalog));
             let usage = cx.new(|_| ui::usage::AccountUsage::new());

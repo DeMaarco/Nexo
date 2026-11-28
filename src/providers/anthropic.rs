@@ -68,6 +68,7 @@ impl LlmProvider for AnthropicProvider {
 
             // índice de bloque -> (id, nombre, json parcial)
             let mut tool_blocks: HashMap<u64, (String, String, String)> = HashMap::new();
+            let mut usage = TokenUsage::default();
             let mut events = sse_events(response);
             while let Some(event) = events.next().await {
                 let event = match event {
@@ -83,6 +84,19 @@ impl LlmProvider for AnthropicProvider {
                 let kind = data.get("type").and_then(Value::as_str).unwrap_or_default();
                 let index = data.get("index").and_then(Value::as_u64).unwrap_or(0);
                 match kind {
+                    "message_start" => {
+                        let u = &data["message"]["usage"];
+                        let read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                        let created = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                        usage.input = u["input_tokens"].as_u64().unwrap_or(0) + read + created;
+                        usage.cached = read;
+                        usage.output = u["output_tokens"].as_u64().unwrap_or(0);
+                    }
+                    "message_delta" => {
+                        if let Some(output) = data.pointer("/usage/output_tokens").and_then(Value::as_u64) {
+                            usage.output = output;
+                        }
+                    }
                     "content_block_start" => {
                         let block = &data["content_block"];
                         if block.get("type").and_then(Value::as_str) == Some("tool_use") {
@@ -141,6 +155,9 @@ impl LlmProvider for AnthropicProvider {
                     "message_stop" => break,
                     _ => {}
                 }
+            }
+            if !usage.is_empty() {
+                yield StreamEvent::Usage(usage);
             }
             yield StreamEvent::Done;
         })

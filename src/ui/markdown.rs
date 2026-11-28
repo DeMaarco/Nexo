@@ -5,12 +5,13 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, ClipboardItem, FontStyle, FontWeight, HighlightStyle, InteractiveText,
-    SharedString, StrikethroughStyle, StyledText, UnderlineStyle, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, FontStyle, FontWeight, HighlightStyle, InteractiveText,
+    SharedString, StrikethroughStyle, UnderlineStyle, div, prelude::*, px,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::ui::app_shell::{icon, icon_glyph, theme, tooltip};
+use crate::ui::selection::{GroupTexts, new_group, selectable};
 use crate::ui::weather_card;
 
 // ------------------------------------------------------------------ modelo
@@ -456,50 +457,63 @@ fn highlights(inline: &Inline) -> Vec<(Range<usize>, HighlightStyle)> {
     result
 }
 
-fn render_inline(inline: &Inline, id: SharedString) -> AnyElement {
-    let text = StyledText::new(SharedString::from(inline.text.clone()))
-        .with_highlights(highlights(inline));
-    if inline.links.is_empty() {
-        return text.into_any_element();
-    }
-    let ranges: Vec<Range<usize>> = inline.links.iter().map(|(r, _)| r.clone()).collect();
-    let urls: Vec<String> = inline.links.iter().map(|(_, u)| u.clone()).collect();
-    InteractiveText::new(id, text)
-        .on_click(ranges, move |index, _, cx| {
-            if let Some(url) = urls.get(index)
-                && (url.starts_with("http://") || url.starts_with("https://"))
-            {
-                cx.open_url(url);
+fn render_inline(inline: &Inline, ids: &mut Ids) -> AnyElement {
+    let id = ids.next();
+    let links = inline.links.clone();
+    selectable(
+        ids.prefix.clone(),
+        &ids.texts,
+        inline.text.clone(),
+        highlights(inline),
+        ids.cx,
+        move |text| {
+            if links.is_empty() {
+                return text.into_any_element();
             }
-        })
-        .into_any_element()
+            let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+            let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
+            InteractiveText::new(id, text)
+                .on_click(ranges, move |index, _, cx| {
+                    if let Some(url) = urls.get(index)
+                        && (url.starts_with("http://") || url.starts_with("https://"))
+                    {
+                        cx.open_url(url);
+                    }
+                })
+                .into_any_element()
+        },
+    )
+    .into_any_element()
 }
 
-struct Ids {
+/// Estado del recorrido: ids únicos, textos seleccionables del mensaje y la app.
+struct Ids<'a> {
     prefix: SharedString,
     next: usize,
+    texts: GroupTexts,
+    cx: &'a App,
 }
 
-impl Ids {
+impl Ids<'_> {
     fn next(&mut self) -> SharedString {
         self.next += 1;
         SharedString::from(format!("{}-md-{}", self.prefix, self.next))
     }
 }
 
-fn render_blocks(blocks: &[Block], ids: &mut Ids) -> Vec<AnyElement> {
+fn render_blocks(blocks: &[Block], ids: &mut Ids<'_>) -> Vec<AnyElement> {
     blocks
         .iter()
         .map(|block| render_block(block, ids))
         .collect()
 }
 
-fn render_block(block: &Block, ids: &mut Ids) -> AnyElement {
+fn render_block(block: &Block, ids: &mut Ids<'_>) -> AnyElement {
     match block {
         Block::Paragraph(inline) => div()
             .text_size(px(15.))
             .line_height(px(24.))
-            .child(render_inline(inline, ids.next()))
+            .child(render_inline(inline, ids))
             .into_any_element(),
         Block::Heading(level, inline) => {
             let size = match level {
@@ -513,7 +527,7 @@ fn render_block(block: &Block, ids: &mut Ids) -> AnyElement {
                 .text_size(px(size))
                 .line_height(px(size * 1.35))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(render_inline(inline, ids.next()))
+                .child(render_inline(inline, ids))
                 .into_any_element()
         }
         Block::Code { lang, text, closed } if lang.as_deref() == Some("weather") => {
@@ -595,7 +609,7 @@ fn render_block(block: &Block, ids: &mut Ids) -> AnyElement {
     }
 }
 
-fn render_code(lang: &Option<String>, text: &str, ids: &mut Ids) -> AnyElement {
+fn render_code(lang: &Option<String>, text: &str, ids: &mut Ids<'_>) -> AnyElement {
     let copy_text = text.to_string();
     div()
         .flex()
@@ -650,29 +664,30 @@ fn render_code(lang: &Option<String>, text: &str, ids: &mut Ids) -> AnyElement {
                 .text_size(px(12.5))
                 .line_height(px(19.))
                 .whitespace_nowrap()
-                .children(text.split('\n').map(|line| {
-                    div().child(if line.is_empty() {
-                        " ".to_string()
-                    } else {
-                        line.to_string()
-                    })
-                })),
+                .child(selectable(
+                    ids.prefix.clone(),
+                    &ids.texts,
+                    text.trim_end_matches('\n').to_string(),
+                    Vec::new(),
+                    ids.cx,
+                    |text| text.into_any_element(),
+                )),
         )
         .into_any_element()
 }
 
-fn render_table(header: &[Inline], rows: &[Vec<Inline>], ids: &mut Ids) -> AnyElement {
+fn render_table(header: &[Inline], rows: &[Vec<Inline>], ids: &mut Ids<'_>) -> AnyElement {
     let columns = header
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
-    let cell = |inline: Option<&Inline>, head: bool, ids: &mut Ids| {
+    let cell = |inline: Option<&Inline>, head: bool, ids: &mut Ids<'_>| {
         div()
             .flex_1()
             .min_w_0()
             .px(px(12.))
             .py(px(8.))
             .when(head, |d| d.font_weight(FontWeight::SEMIBOLD))
-            .children(inline.map(|i| render_inline(i, ids.next())))
+            .children(inline.map(|i| render_inline(i, ids)))
     };
     let mut body: Vec<AnyElement> = Vec::new();
     if !header.is_empty() {
@@ -711,12 +726,15 @@ fn render_table(header: &[Inline], rows: &[Vec<Inline>], ids: &mut Ids) -> AnyEl
         .into_any_element()
 }
 
-/// Convierte Markdown en elementos de GPUI. `id` debe ser único por mensaje.
-pub fn render_markdown(source: &str, id: impl Into<SharedString>) -> AnyElement {
+/// Convierte Markdown en elementos de GPUI. `id` debe ser único por mensaje:
+/// también identifica el grupo de la selección de texto.
+pub fn render_markdown(source: &str, id: impl Into<SharedString>, cx: &App) -> AnyElement {
     let blocks = parse(source);
     let mut ids = Ids {
         prefix: id.into(),
         next: 0,
+        texts: new_group(),
+        cx,
     };
     div()
         .flex()

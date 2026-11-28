@@ -8,7 +8,7 @@
 use futures::StreamExt;
 
 use super::{
-    ChatMessage, ChatRequest, ContentPart, ModelInfo, StreamEvent, ToolSpec, codex,
+    ChatMessage, ChatRequest, ContentPart, ModelInfo, StreamEvent, TokenUsage, ToolSpec, codex,
     create_provider, message_to_chat,
 };
 use crate::db::Db;
@@ -200,12 +200,13 @@ fn fit(text: String, max_chars: usize) -> String {
     out
 }
 
+/// Pide el resumen al modelo; devuelve el texto y los tokens que costó.
 async fn summarize(
     provider: ProviderKind,
     api_key: &str,
     model: &str,
     prompt: String,
-) -> Result<String, String> {
+) -> Result<(String, TokenUsage), String> {
     if provider == ProviderKind::ChatGpt {
         return codex::complete_text(model, SUMMARY_INSTRUCTIONS, &prompt).await;
     }
@@ -225,9 +226,11 @@ async fn summarize(
         effort: None,
     });
     let mut text = String::new();
+    let mut usage = TokenUsage::default();
     while let Some(event) = stream.next().await {
         match event {
             StreamEvent::TextDelta(delta) => text.push_str(&delta),
+            StreamEvent::Usage(spent) => usage.add(&spent),
             StreamEvent::Error(error) => return Err(error),
             StreamEvent::Done => break,
             StreamEvent::ToolCall(_) => {}
@@ -236,7 +239,7 @@ async fn summarize(
     if text.trim().is_empty() {
         Err("El modelo no devolvió el resumen".into())
     } else {
-        Ok(text.trim().to_string())
+        Ok((text.trim().to_string(), usage))
     }
 }
 
@@ -307,7 +310,8 @@ pub async fn compact(
     prompt.push_str("Conversación a resumir:\n\n");
     prompt.push_str(&fit(transcript, max_chars));
 
-    let summary = summarize(provider, api_key, model, prompt).await?;
+    let (summary, usage) = summarize(provider, api_key, model, prompt).await?;
+    let _ = db.record_usage(provider, model, "compact", Some(conversation_id), &usage);
     let summarized = previous.map_or(0, |s| s.summarized) + cut;
     db.set_summary(conversation_id, &summary, &active[cut - 1].id, summarized)?;
     Ok(true)

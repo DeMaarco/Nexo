@@ -34,6 +34,7 @@ use crate::ui::code_widgets::{
     ToolCard, ToolStatus, classify_result, enter, render_tool_card, shimmer, spinner,
 };
 use crate::ui::markdown::render_markdown;
+use crate::ui::selection::{TextSelection, new_group, selectable};
 use crate::ui::usage::{AccountUsage, UsageButton, progress_ring};
 use crate::workspace::attachments::{self, PreparedAttachment};
 
@@ -135,6 +136,8 @@ impl ChatView {
         .detach();
         let input = cx.new(|cx| TextInput::new(cx, "Mensaje").chromeless());
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&TextSelection::global(cx), |_, _, cx| cx.notify())
+            .detach();
         cx.subscribe(&input, |this, _, _: &TextSubmitted, cx| this.send(cx))
             .detach();
         let workspace_input = cx.new(|cx| TextInput::new(cx, "Nombre del espacio"));
@@ -874,6 +877,7 @@ impl ChatView {
             api_key,
             model,
             effort: self.selection.read(cx).effort.clone(),
+            mode: self.mode,
             context_window: self.context_window(cx),
         };
         crate::tokio_handle(cx).spawn(run_agent(config, executor, tx));
@@ -1994,7 +1998,7 @@ impl ChatView {
                         .border_color(theme::border())
                         .bg(theme::surface())
                         .text_size(px(13.))
-                        .child(render_markdown(&summary.summary, "summary".to_string())),
+                        .child(render_markdown(&summary.summary, "summary".to_string(), cx)),
                 )
             })
             .into_any_element()
@@ -2277,7 +2281,14 @@ impl ChatView {
                                 .bg(theme::raised())
                                 .text_size(px(15.))
                                 .line_height(px(24.))
-                                .child(message.body.text.clone()),
+                                .child(selectable(
+                                    SharedString::from(format!("user-{}", message.id)),
+                                    &new_group(),
+                                    message.body.text.clone(),
+                                    Vec::new(),
+                                    cx,
+                                    |text| text.into_any_element(),
+                                )),
                         )
                     })
                     .when(!attachments.is_empty(), |d| {
@@ -2300,6 +2311,7 @@ impl ChatView {
                     body.push(render_markdown(
                         &message.body.text,
                         format!("msg-{}", message.id),
+                        cx,
                     ));
                 }
                 let live = self.current.is_some() && self.current == self.running_conversation;
@@ -2639,7 +2651,7 @@ impl Render for ChatView {
                     body.push(Self::render_progress(progress));
                 }
                 if !self.pending_text.is_empty() {
-                    body.push(render_markdown(&self.pending_text, "pending"));
+                    body.push(render_markdown(&self.pending_text, "pending", cx));
                 }
                 body.push(self.render_activity());
                 d.child(Self::assistant_frame(
@@ -2687,6 +2699,9 @@ impl Render for ChatView {
             .size_full()
             .flex()
             .when(self.resize_drag.is_some(), |d| d.cursor_col_resize())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                TextSelection::global(cx).update(cx, |selection, cx| selection.clear(cx));
+            })
             .on_mouse_move(
                 cx.listener(|this, event: &MouseMoveEvent, _, cx| this.drag_resize(event, cx)),
             )

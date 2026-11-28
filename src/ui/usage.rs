@@ -131,7 +131,7 @@ fn reset_label(resets_at: i64) -> Option<String> {
     })
 }
 
-fn plan_label(plan: &str) -> String {
+pub fn plan_label(plan: &str) -> String {
     let mut chars = plan.chars();
     match chars.next() {
         Some(first) => format!("Plan {}{}", first.to_uppercase(), chars.as_str()),
@@ -219,7 +219,7 @@ impl UsageButton {
         cx.notify();
     }
 
-    fn render_window(window: &LimitWindow) -> impl IntoElement {
+    pub fn render_window(window: &LimitWindow) -> impl IntoElement {
         let percent = window.used_percent.clamp(0., 100.);
         let color = usage_color(percent);
         div()

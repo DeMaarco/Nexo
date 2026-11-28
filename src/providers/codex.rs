@@ -591,6 +591,18 @@ fn build_input(history: &[ChatMessage]) -> Vec<Value> {
     input
 }
 
+/// Tokens acumulados de un hilo de Codex (`tokenUsage.total`).
+fn thread_usage(total: &Value) -> TokenUsage {
+    let count = |key: &str| total.get(key).and_then(Value::as_u64).unwrap_or(0);
+    TokenUsage {
+        input: count("inputTokens"),
+        cached: count("cachedInputTokens"),
+        output: count("outputTokens"),
+        reasoning: count("reasoningOutputTokens"),
+        cost_usd: None,
+    }
+}
+
 /// Frase corta con lo que empieza a hacer Codex en un elemento del turno.
 fn describe_item(item: &Value) -> Option<String> {
     let short = |text: &str| -> String {
@@ -789,6 +801,7 @@ async fn turn(
     let mut unlabeled_deltas = false;
     let mut images: Vec<(String, ImageOutput)> = Vec::new();
     let mut failure: Option<String> = None;
+    let mut usage = TokenUsage::default();
 
     while let Ok(message) = notifications.recv().await {
         match message {
@@ -865,6 +878,11 @@ async fn turn(
                             for event in reply.push(item_id, delta) {
                                 let _ = events.send(event).await;
                             }
+                        }
+                    }
+                    "thread/tokenUsage/updated" => {
+                        if let Some(total) = params.pointer("/tokenUsage/total") {
+                            usage = thread_usage(total);
                         }
                     }
                     "turn/plan/updated" => {
@@ -990,6 +1008,13 @@ async fn turn(
         }
     }
 
+    let _ = config.db.record_usage(
+        ProviderKind::ChatGpt,
+        &config.model,
+        config.mode.as_str(),
+        Some(&config.conversation_id),
+        &usage,
+    );
     let text = reply.answer();
     if !text.is_empty() || !images.is_empty() {
         let message = config.db.insert_message(
@@ -1085,7 +1110,7 @@ pub async fn complete_text(
     model: &str,
     instructions: &str,
     prompt: &str,
-) -> Result<String, String> {
+) -> Result<(String, TokenUsage), String> {
     let codex = client().await?;
     if account().await?.is_none() {
         return Err("Conecta tu cuenta de ChatGPT en Ajustes".into());
@@ -1121,6 +1146,7 @@ pub async fn complete_text(
         .await?;
 
     let mut answer = String::new();
+    let mut usage = TokenUsage::default();
     let mut failure = None;
     while let Ok(message) = notifications.recv().await {
         match message {
@@ -1147,6 +1173,11 @@ pub async fn complete_text(
                             answer = text.to_string();
                         }
                     }
+                    "thread/tokenUsage/updated" => {
+                        if let Some(total) = params.pointer("/tokenUsage/total") {
+                            usage = thread_usage(total);
+                        }
+                    }
                     "error"
                         if !params
                             .get("willRetry")
@@ -1167,7 +1198,7 @@ pub async fn complete_text(
     if answer.trim().is_empty() {
         Err(failure.unwrap_or_else(|| "Codex no devolvió texto".into()))
     } else {
-        Ok(answer)
+        Ok((answer, usage))
     }
 }
 

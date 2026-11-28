@@ -306,3 +306,27 @@ pub struct ConversationSummary {
     /// Mensajes que cubre el resumen.
     pub summarized: usize,
 }
+
+/// Fila de `usage_events`.
+#[derive(Debug, Clone)]
+pub struct UsageEvent {
+    pub created_at: String,
+    pub provider: String,
+    pub model: String,
+    pub mode: String,
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Precio de un modelo en dólares por millón de tokens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPrice {
+    pub provider: String,
+    pub model: String,
+    pub input: f64,
+    pub cached: f64,
+    pub output: f64,
+}

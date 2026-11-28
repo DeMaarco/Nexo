@@ -4,6 +4,7 @@
 pub mod anthropic;
 pub mod codex;
 pub mod context;
+pub mod pricing;
 pub mod gemini;
 pub mod image_options;
 pub mod openai;
@@ -92,11 +93,42 @@ pub struct ChatRequest {
     pub effort: Option<String>,
 }
 
+/// Tokens que consumió una respuesta. `input` incluye los de caché y
+/// `output` incluye los de razonamiento.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    /// Coste que informa el proveedor (OpenRouter), en dólares.
+    pub cost_usd: Option<f64>,
+}
+
+impl TokenUsage {
+    pub fn is_empty(&self) -> bool {
+        self.input == 0 && self.output == 0 && self.cost_usd.is_none()
+    }
+
+    pub fn add(&mut self, other: &TokenUsage) {
+        self.input += other.input;
+        self.cached += other.cached;
+        self.output += other.output;
+        self.reasoning += other.reasoning;
+        self.cost_usd = match (self.cost_usd, other.cost_usd) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
 /// Eventos emitidos durante el streaming de una respuesta.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     TextDelta(String),
     ToolCall(ToolCall),
+    /// Tokens consumidos por la respuesta (al final del streaming).
+    Usage(TokenUsage),
     Error(String),
     Done,
 }
@@ -669,6 +701,8 @@ pub struct AgentConfig {
     pub api_key: String,
     pub model: String,
     pub effort: Option<String>,
+    /// Modo de la conversación (para el registro de gasto).
+    pub mode: crate::db::models::ConversationMode,
     /// Ventana de contexto del modelo; con valor, se autocompacta al pasar del 75 %.
     pub context_window: Option<usize>,
 }
@@ -857,6 +891,15 @@ pub async fn run_agent(
                     let _ = events.send(AgentEvent::Delta(delta)).await;
                 }
                 StreamEvent::ToolCall(call) => calls.push(call),
+                StreamEvent::Usage(usage) => {
+                    let _ = config.db.record_usage(
+                        config.provider,
+                        &config.model,
+                        config.mode.as_str(),
+                        Some(&config.conversation_id),
+                        &usage,
+                    );
+                }
                 StreamEvent::Error(e) => error = Some(e),
                 StreamEvent::Done => break,
             }

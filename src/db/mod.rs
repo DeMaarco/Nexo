@@ -77,6 +77,32 @@ CREATE TABLE IF NOT EXISTS conversation_summaries (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
+-- Tokens de cada respuesta de un modelo (panel de Gasto).
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    conversation_id TEXT,
+    input_tokens INTEGER NOT NULL,
+    cached_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    reasoning_tokens INTEGER NOT NULL,
+    cost_usd REAL
+);
+CREATE INDEX IF NOT EXISTS usage_events_created ON usage_events(created_at);
+
+-- Precios por millón de tokens que el usuario fija a mano.
+CREATE TABLE IF NOT EXISTS model_prices (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input REAL NOT NULL,
+    cached REAL NOT NULL,
+    output REAL NOT NULL,
+    PRIMARY KEY (provider, model)
+);
+
 CREATE TABLE IF NOT EXISTS generated_images (
     id TEXT PRIMARY KEY,
     prompt TEXT NOT NULL,
@@ -440,6 +466,126 @@ impl Db {
             })
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    // ---------------------------------------------------------------- gasto
+
+    pub fn record_usage(
+        &self,
+        provider: ProviderKind,
+        model: &str,
+        mode: &str,
+        conversation_id: Option<&str>,
+        usage: &crate::providers::TokenUsage,
+    ) -> DbResult<()> {
+        if usage.is_empty() {
+            return Ok(());
+        }
+        self.lock()
+            .execute(
+                "INSERT INTO usage_events (created_at, provider, model, mode, conversation_id,
+                     input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    now(),
+                    provider.as_str(),
+                    model,
+                    mode,
+                    conversation_id,
+                    usage.input as i64,
+                    usage.cached as i64,
+                    usage.output as i64,
+                    usage.reasoning as i64,
+                    usage.cost_usd
+                ],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Eventos de uso desde una fecha RFC 3339 (`None` = todos).
+    pub fn usage_events(&self, since: Option<&str>) -> DbResult<Vec<UsageEvent>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT created_at, provider, model, mode, input_tokens, cached_tokens,
+                     output_tokens, reasoning_tokens, cost_usd
+                 FROM usage_events WHERE ?1 IS NULL OR created_at >= ?1
+                 ORDER BY created_at ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![since], |row| {
+                Ok(UsageEvent {
+                    created_at: row.get(0)?,
+                    provider: row.get(1)?,
+                    model: row.get(2)?,
+                    mode: row.get(3)?,
+                    input: row.get::<_, i64>(4)? as u64,
+                    cached: row.get::<_, i64>(5)? as u64,
+                    output: row.get::<_, i64>(6)? as u64,
+                    reasoning: row.get::<_, i64>(7)? as u64,
+                    cost_usd: row.get(8)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    /// Imágenes generadas por proveedor y modelo desde una fecha.
+    pub fn image_counts(&self, since: Option<&str>) -> DbResult<Vec<(String, String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT created_at, provider, model FROM generated_images
+                 WHERE ?1 IS NULL OR created_at >= ?1",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![since], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    pub fn model_prices(&self) -> DbResult<Vec<ModelPrice>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT provider, model, input, cached, output FROM model_prices")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ModelPrice {
+                    provider: row.get(0)?,
+                    model: row.get(1)?,
+                    input: row.get(2)?,
+                    cached: row.get(3)?,
+                    output: row.get(4)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    pub fn set_model_price(&self, price: &ModelPrice) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO model_prices (provider, model, input, cached, output)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(provider, model) DO UPDATE SET input = ?3, cached = ?4, output = ?5",
+                params![price.provider, price.model, price.input, price.cached, price.output],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn delete_model_price(&self, provider: &str, model: &str) -> DbResult<()> {
+        self.lock()
+            .execute(
+                "DELETE FROM model_prices WHERE provider = ?1 AND model = ?2",
+                params![provider, model],
+            )
+            .map_err(err)?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------- resúmenes

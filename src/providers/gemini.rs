@@ -68,6 +68,7 @@ impl LlmProvider for GeminiProvider {
                 }
             };
 
+            let mut usage = TokenUsage::default();
             let mut events = sse_events(response);
             while let Some(event) = events.next().await {
                 let event = match event {
@@ -80,6 +81,18 @@ impl LlmProvider for GeminiProvider {
                 let Ok(chunk) = serde_json::from_str::<Value>(&event.data) else {
                     continue;
                 };
+                // Cada fragmento trae el uso acumulado; vale el último.
+                if let Some(meta) = chunk.get("usageMetadata") {
+                    let count = |key: &str| meta.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    let thoughts = count("thoughtsTokenCount");
+                    usage = TokenUsage {
+                        input: count("promptTokenCount"),
+                        cached: count("cachedContentTokenCount"),
+                        output: count("candidatesTokenCount") + thoughts,
+                        reasoning: thoughts,
+                        cost_usd: None,
+                    };
+                }
                 if let Some(error) = chunk.get("error") {
                     let message = error["message"].as_str().unwrap_or("Error de streaming").to_string();
                     yield StreamEvent::Error(message);
@@ -120,6 +133,9 @@ impl LlmProvider for GeminiProvider {
                         });
                     }
                 }
+            }
+            if !usage.is_empty() {
+                yield StreamEvent::Usage(usage);
             }
             yield StreamEvent::Done;
         })

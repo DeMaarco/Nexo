@@ -21,6 +21,7 @@ use crate::ui::chat_view::ChatView;
 use crate::ui::code_view::CodeView;
 use crate::ui::images_view::ImagesView;
 use crate::ui::settings_view::{SettingsSaved, SettingsView};
+use crate::ui::spending_view::SpendingView;
 
 // ------------------------------------------------------------------ tema
 
@@ -2067,6 +2068,7 @@ pub enum Mode {
     Chat,
     Code,
     Images,
+    Spending,
 }
 
 impl Mode {
@@ -2076,6 +2078,7 @@ impl Mode {
             Mode::Chat => "Chat",
             Mode::Code => "Código",
             Mode::Images => "Imágenes",
+            Mode::Spending => "Gasto",
         }
     }
 
@@ -2085,6 +2088,7 @@ impl Mode {
             Mode::Chat => "Chat",
             Mode::Code => "Código",
             Mode::Images => "Imágenes",
+            Mode::Spending => "Gasto",
         }
     }
 
@@ -2094,6 +2098,7 @@ impl Mode {
             Mode::Chat => icon::CHAT,
             Mode::Code => icon::CODE,
             Mode::Images => icon::IMAGE,
+            Mode::Spending => icon::CHART,
         }
     }
 }
@@ -2104,6 +2109,7 @@ pub struct AppShell {
     chat: Entity<ChatView>,
     code: Entity<CodeView>,
     images: Entity<ImagesView>,
+    spending: Entity<SpendingView>,
 }
 
 impl AppShell {
@@ -2120,6 +2126,7 @@ impl AppShell {
         let chat = cx.new(|cx| ChatView::new(window, cx));
         let code = cx.new(|cx| CodeView::new(window, cx));
         let images = cx.new(|cx| ImagesView::new(window, cx));
+        let spending = cx.new(|cx| SpendingView::new(window, cx));
 
         // Cada sección mantiene su propio modelo; al cambiar Ajustes se revalidan.
         cx.subscribe(&settings, |this, _, _: &SettingsSaved, cx| {
@@ -2141,6 +2148,7 @@ impl AppShell {
             chat,
             code,
             images,
+            spending,
         }
     }
 
@@ -2189,6 +2197,9 @@ impl AppShell {
                 .tooltip(tooltip(mode.label()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.mode = mode;
+                    if mode == Mode::Spending {
+                        this.spending.update(cx, |view, cx| view.refresh(cx));
+                    }
                     cx.notify();
                 }))
         };
@@ -2229,7 +2240,8 @@ impl AppShell {
                     .gap(px(4.))
                     .child(nav(Mode::Chat, cx))
                     .child(nav(Mode::Code, cx))
-                    .child(nav(Mode::Images, cx)),
+                    .child(nav(Mode::Images, cx))
+                    .child(nav(Mode::Spending, cx)),
             )
             .child(
                 div()
@@ -2279,6 +2291,7 @@ impl Render for AppShell {
             Mode::Chat => self.chat.clone().into_any_element(),
             Mode::Code => self.code.clone().into_any_element(),
             Mode::Images => self.images.clone().into_any_element(),
+            Mode::Spending => self.spending.clone().into_any_element(),
         };
         div()
             .size_full()

@@ -236,6 +236,7 @@ pub(crate) fn build_chat_body(request: &ChatRequest, system_role: &str) -> Value
         "model": request.model,
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
     });
     if let Some(effort) = &request.effort {
         body["reasoning"] = json!({ "effort": effort });
@@ -264,6 +265,32 @@ struct PartialToolCall {
     id: String,
     name: String,
     arguments: String,
+}
+
+fn tokens(value: &Value, pointer: &str) -> u64 {
+    value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Uso de Chat Completions (OpenAI y OpenRouter, que añade el coste).
+fn chat_usage(usage: &Value) -> TokenUsage {
+    TokenUsage {
+        input: tokens(usage, "/prompt_tokens"),
+        cached: tokens(usage, "/prompt_tokens_details/cached_tokens"),
+        output: tokens(usage, "/completion_tokens"),
+        reasoning: tokens(usage, "/completion_tokens_details/reasoning_tokens"),
+        cost_usd: usage.get("cost").and_then(Value::as_f64),
+    }
+}
+
+/// Uso de la Responses API.
+fn responses_usage(usage: &Value) -> TokenUsage {
+    TokenUsage {
+        input: tokens(usage, "/input_tokens"),
+        cached: tokens(usage, "/input_tokens_details/cached_tokens"),
+        output: tokens(usage, "/output_tokens"),
+        reasoning: tokens(usage, "/output_tokens_details/reasoning_tokens"),
+        cost_usd: None,
+    }
 }
 
 /// Ejecuta una petición de Chat Completions en streaming y la traduce a `StreamEvent`.
@@ -319,6 +346,10 @@ pub(crate) fn chat_completions_stream(
                     .unwrap_or_else(|| error.to_string());
                 yield StreamEvent::Error(message);
                 break;
+            }
+            // El último fragmento trae el uso (con `stream_options.include_usage`).
+            if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
+                yield StreamEvent::Usage(chat_usage(usage));
             }
             let Some(delta) = chunk.pointer("/choices/0/delta") else {
                 continue;
@@ -539,7 +570,12 @@ pub(crate) fn responses_stream(
                     yield StreamEvent::Error(message);
                     break;
                 }
-                "response.completed" => break,
+                "response.completed" => {
+                    if let Some(usage) = data.pointer("/response/usage") {
+                        yield StreamEvent::Usage(responses_usage(usage));
+                    }
+                    break;
+                }
                 _ => {}
             }
         }
