@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="t">
+  <title id="t">Nexo: chat, código e imágenes con varios proveedores de IA</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b1d23"/>
+      <stop offset="1" stop-color="#14171c"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.86" cy="0.1" r="0.75">
+      <stop offset="0" stop-color="#8c9eff" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#8c9eff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="320" rx="20" fill="url(#bg)"/>
+  <rect width="1280" height="320" rx="20" fill="url(#glow)"/>
+  <rect x="0.5" y="0.5" width="1279" height="319" rx="19.5" fill="none" stroke="#343945"/>
+
+  <!-- Red de nodos decorativa -->
+  <g stroke="#8c9eff" stroke-opacity="0.28" stroke-width="1.5" fill="none">
+    <path d="M928 92 L1040 160 L1158 84 M1040 160 L1010 252 M1040 160 L1170 224 L1158 84 M928 92 L1158 84 M1010 252 L1170 224"/>
+  </g>
+  <g fill="#8c9eff">
+    <circle cx="928" cy="92" r="7" fill-opacity="0.7"/>
+    <circle cx="1158" cy="84" r="9" fill-opacity="0.8"/>
+    <circle cx="1040" cy="160" r="14"/>
+    <circle cx="1010" cy="252" r="7" fill-opacity="0.6"/>
+    <circle cx="1170" cy="224" r="8" fill-opacity="0.75"/>
+  </g>
+
+  <!-- Icono de la app -->
+  <g transform="translate(80 90)">
+    <rect width="140" height="140" rx="32" fill="#1b1d23" stroke="#353a46" stroke-width="3"/>
+    <path d="M44 96 V44 L96 96 V44" fill="none" stroke="#8c9eff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#8c9eff">
+      <circle cx="44" cy="44" r="12"/>
+      <circle cx="44" cy="96" r="12"/>
+      <circle cx="96" cy="44" r="12"/>
+      <circle cx="96" cy="96" r="12"/>
+    </g>
+  </g>
+
+  <g font-family="Geist, 'Segoe UI', system-ui, -apple-system, Helvetica, Arial, sans-serif">
+    <text x="262" y="158" font-size="76" font-weight="700" fill="#f2f4f8">Nexo</text>
+    <text x="264" y="204" font-size="24" fill="#b4bac8">Chat, código e imágenes con varios proveedores de IA</text>
+    <text x="264" y="238" font-size="17" fill="#8c9eff">App nativa para Windows · Rust + GPUI</text>
+  </g>
+</svg>
