@@ -828,8 +828,13 @@ impl ChatView {
         let Ok(executor) = self.make_executor(cx) else {
             return;
         };
-        // Con la cuenta de ChatGPT, Codex pone sus propias herramientas.
-        let (system, tools) = if self.selection.read(cx).provider == Some(ProviderKind::ChatGpt) {
+        // Con una cuenta (ChatGPT, Google), su agente pone sus propias herramientas.
+        let (system, tools) = if self
+            .selection
+            .read(cx)
+            .provider
+            .is_some_and(|p| p.uses_account())
+        {
             (
                 executor.codex_settings().instructions.unwrap_or_default(),
                 Vec::new(),

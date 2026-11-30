@@ -18,17 +18,18 @@ use crate::ui::app_shell::{TextInput, TextSubmitted, icon, icon_button, icon_gly
 use crate::ui::usage::{AccountUsage, UsageButton, UsageState, plan_label};
 
 /// Orden fijo de proveedores: cada uno conserva su color aunque falten otros.
-const PROVIDERS: [ProviderKind; 5] = [
+const PROVIDERS: [ProviderKind; 6] = [
     ProviderKind::OpenAi,
     ProviderKind::Anthropic,
     ProviderKind::Gemini,
     ProviderKind::OpenRouter,
     ProviderKind::ChatGpt,
+    ProviderKind::GoogleAccount,
 ];
 const CHART_HEIGHT: f32 = 200.;
 const TOP_MODELS: usize = 8;
 
-/// Paleta categórica validada para el fondo oscuro (CVD ΔE ≥ 8,4).
+/// Paleta categórica validada para el fondo oscuro (6 colores, CVD ΔE ≥ 8,4).
 fn provider_color(kind: ProviderKind) -> Rgba {
     match kind {
         ProviderKind::OpenAi => rgb(0x3987e5),
@@ -36,6 +37,7 @@ fn provider_color(kind: ProviderKind) -> Rgba {
         ProviderKind::Gemini => rgb(0x199e70),
         ProviderKind::OpenRouter => rgb(0xc98500),
         ProviderKind::ChatGpt => rgb(0xd55181),
+        ProviderKind::GoogleAccount => rgb(0x0ca30c),
     }
 }
 
@@ -86,8 +88,8 @@ enum Metric {
 #[derive(Clone)]
 struct Bucket {
     label: String,
-    cost: [f64; 5],
-    tokens: [f64; 5],
+    cost: [f64; 6],
+    tokens: [f64; 6],
 }
 
 #[derive(Clone)]
@@ -365,8 +367,8 @@ fn build_report(
                 } else {
                     format!("{} {}", weekday(date), date.format("%d/%m"))
                 },
-                cost: [0.; 5],
-                tokens: [0.; 5],
+                cost: [0.; 6],
+                tokens: [0.; 6],
             }
         })
         .collect();
@@ -385,7 +387,7 @@ fn build_report(
         let tokens = event.input + event.output;
         let cost = pricing::event_cost(event, manual);
         // Some(false): debería tener precio y no lo tiene (la cuenta de ChatGPT no cuenta).
-        let priced = (provider != ProviderKind::ChatGpt).then_some(cost.is_some());
+        let priced = (!provider.uses_account()).then_some(cost.is_some());
         if priced == Some(false) {
             report.unpriced += 1;
         }
@@ -421,7 +423,7 @@ fn build_report(
         model.cost += cost;
         model.requests += 1;
         model.unpriced += usize::from(priced == Some(false));
-        model.plan += usize::from(provider == ProviderKind::ChatGpt);
+        model.plan += usize::from(provider.uses_account());
         let mode = modes.entry(event.mode.clone()).or_insert_with(|| Row {
             provider: None,
             model: String::new(),
@@ -436,7 +438,7 @@ fn build_report(
         mode.cost += cost;
         mode.requests += 1;
         mode.unpriced += usize::from(priced == Some(false));
-        mode.plan += usize::from(provider == ProviderKind::ChatGpt);
+        mode.plan += usize::from(provider.uses_account());
     }
     report.buckets = buckets;
     report.models = models.into_values().collect();
@@ -1017,7 +1019,7 @@ impl SpendingView {
             .models
             .iter()
             .filter_map(|r| r.provider.map(|p| (p, r.model.clone())))
-            .filter(|(p, _)| *p != ProviderKind::ChatGpt)
+            .filter(|(p, _)| !p.uses_account())
             .collect();
         for price in &self.manual {
             if let Some(p) = ProviderKind::parse(&price.provider)

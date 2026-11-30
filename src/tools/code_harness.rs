@@ -294,7 +294,7 @@ impl CodeToolExecutor {
     fn has_subagent(&self) -> bool {
         self.access
             .as_ref()
-            .is_some_and(|a| a.provider != crate::db::models::ProviderKind::ChatGpt)
+            .is_some_and(|a| !a.provider.uses_account())
     }
 }
 

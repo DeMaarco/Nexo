@@ -2,6 +2,7 @@
 //! router multi-proveedor (incluida la redirección de generación de imágenes).
 
 pub mod anthropic;
+pub mod antigravity;
 pub mod codex;
 pub mod context;
 pub mod pricing;
@@ -334,6 +335,7 @@ pub fn create_provider(kind: ProviderKind, api_key: &str) -> Arc<dyn LlmProvider
         ProviderKind::Gemini => Arc::new(gemini::GeminiProvider::new(api_key)),
         ProviderKind::OpenRouter => Arc::new(openrouter::OpenRouterProvider::new(api_key)),
         ProviderKind::ChatGpt => Arc::new(codex::CodexProvider),
+        ProviderKind::GoogleAccount => Arc::new(antigravity::AntigravityProvider),
     }
 }
 
@@ -1005,6 +1007,11 @@ pub async fn run_agent(
         let instructions = executor.codex_settings().instructions.unwrap_or_default();
         maybe_compact(&config, &instructions, &[], &events).await;
         codex::run_turn(config, executor, events).await;
+        return;
+    }
+    // La cuenta de Google, a través del agente oficial de Antigravity.
+    if config.provider == ProviderKind::GoogleAccount {
+        antigravity::run_turn(config, executor, events).await;
         return;
     }
 

@@ -11,15 +11,18 @@ pub enum ProviderKind {
     OpenRouter,
     /// Cuenta de ChatGPT conectada mediante el Codex oficial de OpenAI (OAuth).
     ChatGpt,
+    /// Cuenta de Google conectada mediante Antigravity CLI, el agente oficial de Google.
+    GoogleAccount,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 5] = [
+    pub const ALL: [ProviderKind; 6] = [
         ProviderKind::OpenAi,
         ProviderKind::Anthropic,
         ProviderKind::Gemini,
         ProviderKind::OpenRouter,
         ProviderKind::ChatGpt,
+        ProviderKind::GoogleAccount,
     ];
 
     /// Proveedores que se configuran con API key.
@@ -30,9 +33,9 @@ impl ProviderKind {
         ProviderKind::OpenRouter,
     ];
 
-    /// Se autentica con una cuenta (OAuth gestionado por Codex) en lugar de API key.
+    /// Se autentica con una cuenta (OAuth gestionado por Codex o Antigravity) en lugar de API key.
     pub fn uses_account(&self) -> bool {
-        matches!(self, ProviderKind::ChatGpt)
+        matches!(self, ProviderKind::ChatGpt | ProviderKind::GoogleAccount)
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -42,6 +45,7 @@ impl ProviderKind {
             ProviderKind::Gemini => "gemini",
             ProviderKind::OpenRouter => "openrouter",
             ProviderKind::ChatGpt => "chatgpt",
+            ProviderKind::GoogleAccount => "google",
         }
     }
 
@@ -52,6 +56,7 @@ impl ProviderKind {
             "gemini" => Some(ProviderKind::Gemini),
             "openrouter" => Some(ProviderKind::OpenRouter),
             "chatgpt" => Some(ProviderKind::ChatGpt),
+            "google" => Some(ProviderKind::GoogleAccount),
             _ => None,
         }
     }
@@ -63,6 +68,7 @@ impl ProviderKind {
             ProviderKind::Gemini => "Google Gemini",
             ProviderKind::OpenRouter => "OpenRouter",
             ProviderKind::ChatGpt => "ChatGPT (cuenta)",
+            ProviderKind::GoogleAccount => "Google (cuenta)",
         }
     }
 
@@ -74,6 +80,7 @@ impl ProviderKind {
             ProviderKind::Gemini => "gemini-3.8-flash",
             ProviderKind::OpenRouter => "openai/gpt-5.2",
             ProviderKind::ChatGpt => "gpt-5.6-terra",
+            ProviderKind::GoogleAccount => "gemini-3.8-flash",
         }
     }
 
@@ -85,6 +92,7 @@ impl ProviderKind {
             ProviderKind::Gemini => Some("gemini-nano-banana-2.1"),
             ProviderKind::OpenRouter => Some("bytedance-seed/seedream-4.5"),
             ProviderKind::ChatGpt => Some("gpt-5.6-terra"),
+            ProviderKind::GoogleAccount => None,
         }
     }
 }

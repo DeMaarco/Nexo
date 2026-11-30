@@ -94,6 +94,7 @@ pub mod theme {
             ProviderKind::Gemini => rgb(0x6fa6ff),
             ProviderKind::OpenRouter => rgb(0xb38bfa),
             ProviderKind::ChatGpt => rgb(0xd5dbe5),
+            ProviderKind::GoogleAccount => rgb(0x8fd0ff),
         }
     }
 

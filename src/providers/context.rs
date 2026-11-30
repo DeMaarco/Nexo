@@ -86,6 +86,7 @@ pub fn context_window(provider: ProviderKind, model: &str, info: Option<&ModelIn
         ProviderKind::Anthropic => 200_000,
         ProviderKind::Gemini => 1_048_576,
         ProviderKind::ChatGpt => 400_000,
+        ProviderKind::GoogleAccount => 1_048_576,
         ProviderKind::OpenAi | ProviderKind::OpenRouter => {
             if model.contains("gpt-4.1") {
                 1_047_576
@@ -228,6 +229,10 @@ pub async fn one_shot(
 ) -> Result<(String, TokenUsage), String> {
     if provider == ProviderKind::ChatGpt {
         return codex::complete_text_with_effort(model, effort, instructions, &prompt).await;
+    }
+    if provider == ProviderKind::GoogleAccount {
+        return super::antigravity::complete_text_with_effort(model, effort, instructions, &prompt)
+            .await;
     }
     let llm = create_provider(provider, api_key);
     llm.prepare().await;

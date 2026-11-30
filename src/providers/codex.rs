@@ -1432,7 +1432,7 @@ fn item_kind(item: &Value) -> Option<StepKind> {
 }
 
 /// Primera línea de un texto, sin marcas de Markdown y acortada.
-fn headline(text: &str, max: usize) -> String {
+pub(crate) fn headline(text: &str, max: usize) -> String {
     let line = text
         .lines()
         .map(str::trim)
@@ -1476,7 +1476,7 @@ fn step_title(item: &Value) -> Option<String> {
 }
 
 /// Final de un texto largo (las salidas de comandos importan por el final).
-fn tail(text: &str, max_lines: usize, max_chars: usize) -> String {
+pub(crate) fn tail(text: &str, max_lines: usize, max_chars: usize) -> String {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     let skipped = lines.len().saturating_sub(max_lines);
     let mut out = lines[skipped..].join("\n");

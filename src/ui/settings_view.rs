@@ -6,7 +6,7 @@ use gpui::{App, Context, Entity, EventEmitter, SharedString, Window, div, prelud
 
 use crate::db::Db;
 use crate::db::models::{ProviderKey, ProviderKind};
-use crate::providers::codex;
+use crate::providers::{antigravity, codex};
 use crate::ui::app_shell::{
     CatalogState, ModelCatalog, ModelPicked, ModelPicker, ModelUse, TextInput, TextSubmitted,
     checkbox, icon, icon_button, icon_fill_button, icon_glyph, provider_dot, section_title,
@@ -29,6 +29,8 @@ pub struct SettingsView {
     forms: Vec<ProviderForm>,
     codex: CodexState,
     codex_picker: Entity<ModelPicker>,
+    google: GoogleState,
+    google_picker: Entity<ModelPicker>,
 }
 
 impl EventEmitter<SettingsSaved> for SettingsView {}
@@ -110,6 +112,7 @@ impl SettingsView {
         cx.observe(&ModelCatalog::global(cx), |this, _, cx| {
             this.apply_default_models(cx);
             this.apply_codex_default(cx);
+            this.apply_google_default(cx);
         })
         .detach();
 
@@ -124,12 +127,27 @@ impl SettingsView {
         })
         .detach();
 
+        let google_model =
+            stored_key(cx, ProviderKind::GoogleAccount).map(|k| k.default_chat_model);
+        let google_picker = cx.new(|cx| {
+            let mut picker = ModelPicker::new("settings-chat-google", ModelUse::Any, 380., cx);
+            picker.set(Some(ProviderKind::GoogleAccount), google_model, cx);
+            picker
+        });
+        cx.subscribe(&google_picker, |this, _, event: &ModelPicked, cx| {
+            this.save_google_model(event.id.clone(), cx)
+        })
+        .detach();
+
         let mut view = Self {
             forms,
             codex: CodexState::Checking,
             codex_picker,
+            google: GoogleState::Checking,
+            google_picker,
         };
         view.check_codex(cx);
+        view.check_google(cx);
         view
     }
 
@@ -443,6 +461,7 @@ impl Render for SettingsView {
             .flex_col()
             .gap(px(12.))
             .child(self.render_codex(cx))
+            .child(self.render_google(cx))
             .children(
                 (0..self.forms.len())
                     .map(|i| self.render_form(i, cx))
@@ -833,6 +852,308 @@ impl SettingsView {
                         .text_size(px(12.))
                         .text_color(theme::faint())
                         .child("Las gestiona Codex; Nexo no las guarda."),
+                ),
+            )
+    }
+}
+
+// ------------------------------------------------------------------ cuenta de Google
+
+/// Estado de la cuenta de Google (a través de Antigravity CLI).
+enum GoogleState {
+    Checking,
+    Unavailable(String),
+    SignedOut(Option<String>),
+    LoggingIn,
+    /// Antigravity tiene sesión pero el usuario la desconectó de Nexo.
+    Paused(antigravity::AccountInfo),
+    SignedIn(antigravity::AccountInfo),
+}
+
+impl SettingsView {
+    fn set_google_row(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let kind = ProviderKind::GoogleAccount;
+        let existing = stored_key(cx, kind);
+        if existing.is_none() && !enabled {
+            return;
+        }
+        let key = ProviderKey {
+            provider: kind,
+            api_key: String::new(),
+            default_chat_model: existing
+                .as_ref()
+                .map(|k| k.default_chat_model.clone())
+                .unwrap_or_else(|| kind.suggested_chat_model().to_string()),
+            default_image_model: None,
+            enabled,
+        };
+        if existing.as_ref().map(|k| k.enabled) != Some(enabled) {
+            self.persist(&key, cx);
+        }
+        ModelCatalog::global(cx).update(cx, |catalog, cx| {
+            if enabled {
+                catalog.refresh(kind, String::new(), cx);
+            } else {
+                catalog.forget(kind, cx);
+            }
+        });
+        let model = stored_key(cx, kind).map(|k| k.default_chat_model);
+        self.google_picker
+            .update(cx, |picker, cx| picker.set(Some(kind), model, cx));
+    }
+
+    fn apply_google_state(&mut self, state: GoogleState, cx: &mut Context<Self>) {
+        // Con sesión en Antigravity se conecta sola, salvo que el usuario la
+        // hubiera desconectado de Nexo.
+        let state = match state {
+            GoogleState::SignedIn(info)
+                if stored_key(cx, ProviderKind::GoogleAccount).is_some_and(|k| !k.enabled) =>
+            {
+                GoogleState::Paused(info)
+            }
+            other => other,
+        };
+        match &state {
+            GoogleState::SignedIn(_) => self.set_google_row(true, cx),
+            GoogleState::SignedOut(_) => self.set_google_row(false, cx),
+            _ => {}
+        }
+        self.google = state;
+        cx.notify();
+    }
+
+    /// Comprueba si Antigravity tiene una sesión de Google iniciada.
+    fn check_google(&mut self, cx: &mut Context<Self>) {
+        self.google = GoogleState::Checking;
+        let task = crate::tokio_handle(cx).spawn(antigravity::account());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |this, cx| {
+                let state = match result {
+                    Ok(antigravity::AccountStatus::SignedIn(info)) => GoogleState::SignedIn(info),
+                    Ok(antigravity::AccountStatus::SignedOut(_)) => GoogleState::SignedOut(None),
+                    Err(error) => GoogleState::Unavailable(error),
+                };
+                this.apply_google_state(state, cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Antigravity abre la página oficial de Google y espera a que termine el login.
+    fn connect_google(&mut self, cx: &mut Context<Self>) {
+        if let GoogleState::Paused(info) = &self.google {
+            let info = info.clone();
+            self.google = GoogleState::SignedIn(info);
+            self.set_google_row(true, cx);
+            cx.notify();
+            return;
+        }
+        self.google = GoogleState::LoggingIn;
+        let task = crate::tokio_handle(cx).spawn(antigravity::login());
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            this.update(cx, |this, cx| {
+                // Si el usuario canceló mientras tanto, se ignora el resultado.
+                if !matches!(this.google, GoogleState::LoggingIn) {
+                    return;
+                }
+                let state = match result {
+                    Ok(info) => GoogleState::SignedIn(info),
+                    Err(error) => GoogleState::SignedOut(Some(error)),
+                };
+                this.apply_google_state(state, cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_google_login(&mut self, cx: &mut Context<Self>) {
+        crate::tokio_handle(cx).spawn(antigravity::cancel_login());
+        self.apply_google_state(GoogleState::SignedOut(None), cx);
+    }
+
+    /// Desconecta la cuenta de Nexo; la sesión de Antigravity sigue abierta.
+    fn disconnect_google(&mut self, cx: &mut Context<Self>) {
+        if let GoogleState::SignedIn(info) = &self.google {
+            let info = info.clone();
+            self.set_google_row(false, cx);
+            self.google = GoogleState::Paused(info);
+            cx.notify();
+        }
+    }
+
+    fn save_google_model(&mut self, model: String, cx: &mut Context<Self>) {
+        if let Some(mut key) = stored_key(cx, ProviderKind::GoogleAccount) {
+            key.default_chat_model = model;
+            self.persist(&key, cx);
+        }
+    }
+
+    /// Ajusta el modelo por defecto cuando llega la lista de modelos de la cuenta.
+    fn apply_google_default(&mut self, cx: &mut Context<Self>) {
+        let kind = ProviderKind::GoogleAccount;
+        let Some(mut key) = stored_key(cx, kind) else {
+            return;
+        };
+        let ids: Vec<String> = ModelCatalog::global(cx)
+            .read(cx)
+            .models(kind)
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        if !ids.is_empty() && !ids.contains(&key.default_chat_model) {
+            key.default_chat_model = ids[0].clone();
+            self.persist(&key, cx);
+            let model = Some(key.default_chat_model.clone());
+            self.google_picker
+                .update(cx, |picker, cx| picker.set(Some(kind), model, cx));
+        }
+    }
+
+    fn render_google(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let kind = ProviderKind::GoogleAccount;
+        let color = theme::provider(kind);
+        let status = match &self.google {
+            GoogleState::Checking => Some((theme::muted(), "Comprobando…")),
+            GoogleState::Unavailable(_) => Some((theme::danger(), "Antigravity no disponible")),
+            GoogleState::SignedOut(_) => None,
+            GoogleState::LoggingIn => Some((theme::accent(), "Esperando al navegador…")),
+            GoogleState::Paused(_) => Some((theme::muted(), "Desconectada de Nexo")),
+            GoogleState::SignedIn(_) => Some((theme::success(), "Conectado")),
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(36.))
+            .px(px(12.))
+            .bg(theme::panel())
+            .child(provider_dot(kind, 9.))
+            .child(section_title(kind.label()))
+            .children(status.map(|(color, text)| {
+                div()
+                    .ml(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .child(div().size(px(6.)).rounded_full().bg(color))
+                    .child(text)
+            }));
+
+        let note = |text: String, color| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.))
+                .text_color(color)
+                .child(text)
+        };
+        let plan_badge = |info: &antigravity::AccountInfo| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(13.))
+                .child(div().truncate().child("Cuenta de Google"))
+                .children(info.plan.clone().map(|plan| {
+                    div()
+                        .px(px(6.))
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme::RADIUS_SM))
+                        .border_1()
+                        .border_color(theme::border_strong())
+                        .text_size(px(11.))
+                        .text_color(theme::muted())
+                        .child(plan)
+                }))
+        };
+        let connect = |label: &'static str, hint: &'static str, cx: &mut Context<Self>| {
+            styled_button(
+                "google-connect",
+                label,
+                color,
+                cx.listener(|this, _, _, cx| this.connect_google(cx)),
+            )
+            .tooltip(tooltip(hint))
+        };
+        let account = settings_row(icon::USER, "Cuenta");
+        let account = match &self.google {
+            GoogleState::Checking => account,
+            GoogleState::Unavailable(error) => account
+                .child(note(error.clone(), theme::danger()))
+                .child(
+                    icon_button(
+                        "google-retry",
+                        icon::REFRESH,
+                        cx.listener(|this, _, _, cx| this.check_google(cx)),
+                    )
+                    .tooltip(tooltip("Reintentar")),
+                ),
+            GoogleState::SignedOut(error) => account
+                .child(note(error.clone().unwrap_or_default(), theme::danger()))
+                .child(connect(
+                    "Conectar",
+                    "Iniciar sesión con Google en el navegador (lo hace Antigravity)",
+                    cx,
+                )),
+            GoogleState::LoggingIn => account.child(div().flex_1()).child(
+                icon_button(
+                    "google-cancel",
+                    icon::CLOSE,
+                    cx.listener(|this, _, _, cx| this.cancel_google_login(cx)),
+                )
+                .tooltip(tooltip("Cancelar")),
+            ),
+            GoogleState::Paused(info) => account.child(plan_badge(info)).child(connect(
+                "Conectar",
+                "Volver a usar la cuenta de Google en Nexo",
+                cx,
+            )),
+            GoogleState::SignedIn(info) => account.child(plan_badge(info)).child(
+                icon_button(
+                    "google-disconnect",
+                    icon::SIGN_OUT,
+                    cx.listener(|this, _, _, cx| this.disconnect_google(cx)),
+                )
+                .tooltip(tooltip(
+                    "Desconectar de Nexo (la sesión de Antigravity sigue abierta)",
+                )),
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(theme::RADIUS_LG))
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::bg())
+            .overflow_hidden()
+            .child(header)
+            .child(account)
+            .when(matches!(self.google, GoogleState::SignedIn(_)), |d| {
+                d.child(
+                    settings_row(icon::CHAT, "Chat y código").child(self.google_picker.clone()),
+                )
+            })
+            .child(
+                settings_row(icon::KEY, "Credenciales").child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(theme::faint())
+                        .child("Las gestiona Antigravity CLI de Google; Nexo no las guarda."),
                 ),
             )
     }

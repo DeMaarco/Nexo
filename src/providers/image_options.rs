@@ -346,7 +346,7 @@ pub fn image_option_groups(provider: Option<ProviderKind>, model: &str) -> Vec<O
             openrouter_options(supported.as_deref())
         }
         Some(ProviderKind::ChatGpt) => codex_options(),
-        Some(ProviderKind::Anthropic) | None => Vec::new(),
+        Some(ProviderKind::Anthropic | ProviderKind::GoogleAccount) | None => Vec::new(),
     };
     let mut groups = Vec::new();
     if !model_options.is_empty() {
@@ -405,7 +405,9 @@ pub fn image_features(provider: Option<ProviderKind>, model: &str) -> ImageFeatu
             mask: false,
             seed: false,
         },
-        Some(ProviderKind::Anthropic) | None => ImageFeatures::default(),
+        Some(ProviderKind::Anthropic | ProviderKind::GoogleAccount) | None => {
+            ImageFeatures::default()
+        }
     }
 }
 
@@ -543,7 +545,10 @@ pub fn estimated_cost(
                 None
             }
         }
-        ProviderKind::OpenRouter | ProviderKind::ChatGpt | ProviderKind::Anthropic => None,
+        ProviderKind::OpenRouter
+        | ProviderKind::ChatGpt
+        | ProviderKind::Anthropic
+        | ProviderKind::GoogleAccount => None,
     }
 }
 
@@ -580,6 +585,16 @@ pub async fn enhance_prompt(
     if provider == ProviderKind::ChatGpt {
         let (text, usage) =
             super::codex::complete_text(model, ENHANCE_INSTRUCTIONS, prompt).await?;
+        return Ok((clean_enhanced(&text), usage));
+    }
+    if provider == ProviderKind::GoogleAccount {
+        let (text, usage) = super::antigravity::complete_text_with_effort(
+            model,
+            Some("low"),
+            ENHANCE_INSTRUCTIONS,
+            prompt,
+        )
+        .await?;
         return Ok((clean_enhanced(&text), usage));
     }
     let llm = super::create_provider(provider, api_key);

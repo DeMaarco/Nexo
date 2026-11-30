@@ -117,7 +117,7 @@ fn vendor(provider: ProviderKind) -> Option<&'static str> {
         ProviderKind::OpenAi => Some("openai/"),
         ProviderKind::Anthropic => Some("anthropic/"),
         ProviderKind::Gemini => Some("google/"),
-        ProviderKind::OpenRouter | ProviderKind::ChatGpt => None,
+        ProviderKind::OpenRouter | ProviderKind::ChatGpt | ProviderKind::GoogleAccount => None,
     }
 }
 
@@ -137,13 +137,13 @@ fn catalog_price(provider: ProviderKind, model: &str) -> Option<Price> {
         .map(|(_, price)| *price)
 }
 
-/// Precio de un modelo. La cuenta de ChatGPT no tiene precio por token (va en el plan).
+/// Precio de un modelo. Las cuentas (ChatGPT, Google) no tienen precio por token (va en el plan).
 pub fn price_for(
     provider: ProviderKind,
     model: &str,
     manual: &[ModelPrice],
 ) -> Option<(Price, PriceSource)> {
-    if provider == ProviderKind::ChatGpt {
+    if provider.uses_account() {
         return None;
     }
     if let Some(p) = manual
