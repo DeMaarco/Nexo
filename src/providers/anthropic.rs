@@ -1,13 +1,15 @@
 //! Anthropic: Messages API con streaming, visión y tool calling.
 //! No genera imágenes (`supports_image_generation = false`).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
+use super::turn_end::{Failure, SseDecoder};
 use super::*;
 
 const BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -66,100 +68,10 @@ impl LlmProvider for AnthropicProvider {
                 }
             };
 
-            // índice de bloque -> (id, nombre, json parcial)
-            let mut tool_blocks: HashMap<u64, (String, String, String)> = HashMap::new();
-            let mut usage = TokenUsage::default();
-            let mut events = sse_events(response);
-            while let Some(event) = events.next().await {
-                let event = match event {
-                    Ok(e) => e,
-                    Err(e) => {
-                        yield StreamEvent::Error(e);
-                        break;
-                    }
-                };
-                let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
-                    continue;
-                };
-                let kind = data.get("type").and_then(Value::as_str).unwrap_or_default();
-                let index = data.get("index").and_then(Value::as_u64).unwrap_or(0);
-                match kind {
-                    "message_start" => {
-                        let u = &data["message"]["usage"];
-                        let read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                        let created = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-                        usage.input = u["input_tokens"].as_u64().unwrap_or(0) + read + created;
-                        usage.cached = read;
-                        usage.output = u["output_tokens"].as_u64().unwrap_or(0);
-                    }
-                    "message_delta" => {
-                        if let Some(output) = data.pointer("/usage/output_tokens").and_then(Value::as_u64) {
-                            usage.output = output;
-                        }
-                    }
-                    "content_block_start" => {
-                        let block = &data["content_block"];
-                        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                            tool_blocks.insert(
-                                index,
-                                (
-                                    block["id"].as_str().unwrap_or_default().to_string(),
-                                    block["name"].as_str().unwrap_or_default().to_string(),
-                                    String::new(),
-                                ),
-                            );
-                        }
-                    }
-                    "content_block_delta" => {
-                        let delta = &data["delta"];
-                        match delta.get("type").and_then(Value::as_str) {
-                            Some("text_delta") => {
-                                if let Some(text) = delta["text"].as_str() {
-                                    yield StreamEvent::TextDelta(text.to_string());
-                                }
-                            }
-                            Some("input_json_delta") => {
-                                if let (Some(block), Some(partial)) =
-                                    (tool_blocks.get_mut(&index), delta["partial_json"].as_str())
-                                {
-                                    block.2.push_str(partial);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    "content_block_stop" => {
-                        if let Some((id, name, raw)) = tool_blocks.remove(&index) {
-                            let arguments = if raw.trim().is_empty() {
-                                json!({})
-                            } else {
-                                serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-                            };
-                            yield StreamEvent::ToolCall(ToolCall {
-                                id,
-                                name,
-                                arguments,
-                                thought_signature: None,
-                            });
-                        }
-                    }
-                    "error" => {
-                        let message = data
-                            .pointer("/error/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Error de streaming")
-                            .to_string();
-                        yield StreamEvent::Error(message);
-                        break;
-                    }
-                    "message_stop" => break,
-                    _ => {}
-                }
+            let mut reply = turn_end::decode(sse_events(response), Decoder::default());
+            while let Some(event) = reply.next().await {
+                yield event;
             }
-            if !usage.is_empty() {
-                yield StreamEvent::Usage(usage);
-            }
-            yield StreamEvent::Done;
         })
     }
 
@@ -226,6 +138,134 @@ impl LlmProvider for AnthropicProvider {
             }
             Ok(models)
         })
+    }
+}
+
+/// Lee el stream de la Messages API. La respuesta está completa con
+/// `message_stop` y un `stop_reason` de final normal.
+#[derive(Default)]
+struct Decoder {
+    usage: TokenUsage,
+    stop_reason: Option<String>,
+    /// Llegó `message_stop`.
+    ended: bool,
+    error: Option<String>,
+    /// Bloques `tool_use` abiertos: índice -> (id, nombre, json parcial).
+    open: BTreeMap<u64, (String, String, String)>,
+    /// Bloques cerrados, sin interpretar hasta saber cómo acaba la respuesta.
+    calls: Vec<(String, String, String)>,
+}
+
+impl SseDecoder for Decoder {
+    fn event(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> ControlFlow<()> {
+        let Ok(data) = serde_json::from_str::<Value>(data) else {
+            return ControlFlow::Continue(());
+        };
+        let kind = data.get("type").and_then(Value::as_str).unwrap_or_default();
+        let index = data.get("index").and_then(Value::as_u64).unwrap_or(0);
+        match kind {
+            "message_start" => {
+                let u = &data["message"]["usage"];
+                let read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                let created = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                self.usage.input = u["input_tokens"].as_u64().unwrap_or(0) + read + created;
+                self.usage.cached = read;
+                self.usage.output = u["output_tokens"].as_u64().unwrap_or(0);
+            }
+            "message_delta" => {
+                if let Some(output) = data.pointer("/usage/output_tokens").and_then(Value::as_u64) {
+                    self.usage.output = output;
+                }
+                if let Some(reason) = data.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(reason.to_string());
+                }
+            }
+            "content_block_start" => {
+                let block = &data["content_block"];
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    self.open.insert(
+                        index,
+                        (
+                            block["id"].as_str().unwrap_or_default().to_string(),
+                            block["name"].as_str().unwrap_or_default().to_string(),
+                            String::new(),
+                        ),
+                    );
+                }
+            }
+            "content_block_delta" => {
+                let delta = &data["delta"];
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta["text"].as_str() {
+                            out.push(StreamEvent::TextDelta(text.to_string()));
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let (Some(block), Some(partial)) =
+                            (self.open.get_mut(&index), delta["partial_json"].as_str())
+                        {
+                            block.2.push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let Some(call) = self.open.remove(&index) {
+                    self.calls.push(call);
+                }
+            }
+            "error" => {
+                let message = data
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Error de streaming");
+                self.error = Some(turn_end::provider_error(message));
+                return ControlFlow::Break(());
+            }
+            "message_stop" => {
+                self.ended = true;
+                return ControlFlow::Break(());
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn finish(self, out: &mut Vec<StreamEvent>) -> Result<Vec<ToolCall>, Failure> {
+        if !self.usage.is_empty() {
+            out.push(StreamEvent::Usage(self.usage));
+        }
+        if let Some(error) = self.error {
+            return Err(Failure::Reason(error));
+        }
+        // El motivo de un corte vale más que lo que falte después de él.
+        match self.stop_reason.as_deref() {
+            None | Some("end_turn" | "tool_use" | "stop_sequence") => {}
+            Some(reason) => {
+                return Err(Failure::Reason(match reason {
+                    "max_tokens" => turn_end::TOKEN_LIMIT.into(),
+                    "model_context_window_exceeded" => turn_end::CONTEXT_LIMIT.into(),
+                    "refusal" => turn_end::REFUSAL.into(),
+                    "pause_turn" => "Anthropic pausó la respuesta antes de terminarla".into(),
+                    other => turn_end::unknown_reason(other),
+                }));
+            }
+        }
+        if !self.ended {
+            return Err(Failure::Unfinished);
+        }
+        if self.stop_reason.is_none() {
+            return Err(turn_end::missing_reason());
+        }
+        if let Some((_, name, _)) = self.open.values().next() {
+            return Err(turn_end::cut_call(name));
+        }
+        self.calls
+            .into_iter()
+            .map(|(id, name, raw)| turn_end::text_call(id, name, &raw))
+            .collect()
     }
 }
 
@@ -330,4 +370,109 @@ fn build_body(request: &ChatRequest) -> Value {
             .collect();
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::turn_end::testing::{run, run_dropped};
+
+    const START: &str = r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#;
+    const TEXT: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hola"}}"#;
+    const TOOL_START: &str = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"#;
+    const TOOL_STOP: &str = r#"{"type":"content_block_stop","index":1}"#;
+    const STOP: &str = r#"{"type":"message_stop"}"#;
+
+    fn arguments(partial: &str) -> String {
+        json!({ "type": "content_block_delta", "index": 1,
+            "delta": { "type": "input_json_delta", "partial_json": partial } })
+        .to_string()
+    }
+
+    fn reason(reason: &str) -> String {
+        json!({ "type": "message_delta", "delta": { "stop_reason": reason },
+            "usage": { "output_tokens": 7 } })
+        .to_string()
+    }
+
+    #[test]
+    fn a_reply_with_its_final_event_is_complete() {
+        let args = arguments(r#"{"path":"a.rs"}"#);
+        let done = reason("tool_use");
+        let reply = run(
+            Decoder::default(),
+            &[START, TEXT, TOOL_START, &args, TOOL_STOP, &done, STOP],
+        );
+        assert_eq!(reply.complete().text, "Hola");
+        assert_eq!(reply.calls[0].arguments, json!({ "path": "a.rs" }));
+        assert_eq!(reply.usage[0].output, 7);
+        // Una herramienta sin parámetros no manda argumentos.
+        let reply = run(Decoder::default(), &[TOOL_START, TOOL_STOP, &done, STOP]);
+        assert_eq!(reply.complete().calls[0].arguments, json!({}));
+        for ok in ["end_turn", "stop_sequence"] {
+            run(Decoder::default(), &[TEXT, &reason(ok), STOP]).complete();
+        }
+    }
+
+    #[test]
+    fn cuts_and_blocks_are_errors_without_tool_calls() {
+        let args = arguments(r#"{"path":"a.rs"}"#);
+        for (stop, expected) in [
+            ("max_tokens", turn_end::TOKEN_LIMIT),
+            ("model_context_window_exceeded", turn_end::CONTEXT_LIMIT),
+            ("refusal", turn_end::REFUSAL),
+            ("pause_turn", "pausó"),
+            ("motivo_nuevo", "motivo_nuevo"),
+        ] {
+            let done = reason(stop);
+            let reply = run(
+                Decoder::default(),
+                &[START, TEXT, TOOL_START, &args, TOOL_STOP, &done, STOP],
+            );
+            assert!(reply.failure().contains(expected), "{stop}: {reply:?}");
+            assert_eq!(reply.text, "Hola");
+            // Lo gastado se registra igual.
+            assert_eq!(reply.usage[0].output, 7);
+        }
+        // El límite de tokens parte los argumentos: se avisa del límite.
+        let half = arguments(r#"{"path":"a"#);
+        let done = reason("max_tokens");
+        let reply = run(Decoder::default(), &[TOOL_START, &half, TOOL_STOP, &done, STOP]);
+        assert_eq!(reply.failure(), turn_end::TOKEN_LIMIT);
+    }
+
+    #[test]
+    fn a_stream_without_message_stop_is_not_complete() {
+        let args = arguments(r#"{"path":"a.rs"}"#);
+        let done = reason("end_turn");
+        for events in [
+            &[][..],
+            &[START, TEXT],
+            &[START, TEXT, TOOL_START, &args, TOOL_STOP],
+            &[START, TEXT, &done],
+        ] {
+            let reply = run(Decoder::default(), events);
+            assert!(reply.failure().contains("se cerró antes"), "{events:?}");
+        }
+        let reply = run_dropped(Decoder::default(), &[START, TEXT], "reset");
+        assert!(reply.failure().contains("se cerró antes") && reply.failure().contains("reset"));
+        assert!(run(Decoder::default(), &[TEXT, STOP]).failure().contains("sin indicar"));
+        let error = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        let reply = run(Decoder::default(), &[TEXT, error]);
+        assert!(reply.failure().contains("interrumpió") && reply.failure().contains("Overloaded"));
+    }
+
+    #[test]
+    fn broken_arguments_never_run_as_empty_ones() {
+        let done = reason("tool_use");
+        for raw in [r#"{"path":"a"#, "[1]", "null", "texto"] {
+            let args = arguments(raw);
+            let reply = run(Decoder::default(), &[TOOL_START, &args, TOOL_STOP, &done, STOP]);
+            assert!(reply.failure().contains("argumentos no válidos"), "{raw}");
+        }
+        // Un bloque que no se cerró.
+        let args = arguments(r#"{"path":"a.rs"}"#);
+        let reply = run(Decoder::default(), &[TOOL_START, &args, &done, STOP]);
+        assert!(reply.failure().contains("cortada"));
+    }
 }

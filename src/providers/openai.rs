@@ -4,6 +4,7 @@
 //! para OpenRouter.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use base64::Engine;
 use futures::StreamExt;
@@ -11,6 +12,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
+use super::turn_end::{Failure, SseDecoder};
 use super::*;
 
 const BASE_URL: &str = "https://api.openai.com/v1";
@@ -377,80 +379,136 @@ pub(crate) fn chat_completions_stream(
             }
         };
 
-        let mut calls: BTreeMap<u64, PartialToolCall> = BTreeMap::new();
-        let mut events = sse_events(response);
-        while let Some(event) = events.next().await {
-            let event = match event {
-                Ok(e) => e,
-                Err(e) => {
-                    yield StreamEvent::Error(e);
-                    break;
-                }
-            };
-            if event.data == "[DONE]" {
-                break;
-            }
-            let Ok(chunk) = serde_json::from_str::<Value>(&event.data) else {
-                continue;
-            };
-            if let Some(error) = chunk.get("error") {
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| error.to_string());
-                yield StreamEvent::Error(message);
-                break;
-            }
-            // El último fragmento trae el uso (con `stream_options.include_usage`).
-            if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
-                yield StreamEvent::Usage(chat_usage(usage));
-            }
-            let Some(delta) = chunk.pointer("/choices/0/delta") else {
-                continue;
-            };
-            if let Some(text) = delta.get("content").and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                yield StreamEvent::TextDelta(text.to_string());
-            }
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                for call in tool_calls {
-                    let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
-                    let entry = calls.entry(index).or_default();
-                    if let Some(id) = call.get("id").and_then(Value::as_str) {
-                        entry.id = id.to_string();
-                    }
-                    if let Some(function) = call.get("function") {
-                        if let Some(name) = function.get("name").and_then(Value::as_str) {
-                            entry.name.push_str(name);
-                        }
-                        if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-                            entry.arguments.push_str(args);
-                        }
-                    }
-                }
-            }
+        let mut reply = turn_end::decode(sse_events(response), ChatDecoder::default());
+        while let Some(event) = reply.next().await {
+            yield event;
         }
-
-        for (_, call) in calls {
-            if call.name.is_empty() {
-                continue;
-            }
-            let arguments = if call.arguments.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}))
-            };
-            yield StreamEvent::ToolCall(ToolCall {
-                id: if call.id.is_empty() { crate::db::new_id() } else { call.id },
-                name: call.name,
-                arguments,
-                thought_signature: None,
-            });
-        }
-        yield StreamEvent::Done;
     })
+}
+
+/// Lee el stream de Chat Completions (OpenAI y OpenRouter). La respuesta está
+/// completa con `[DONE]` y un `finish_reason` de final normal.
+#[derive(Default)]
+struct ChatDecoder {
+    /// Llegó `[DONE]`.
+    done: bool,
+    finish_reason: Option<String>,
+    error: Option<String>,
+    refusal: String,
+    calls: BTreeMap<u64, PartialToolCall>,
+}
+
+/// `finish_reason` de una respuesta que terminó por sí sola.
+fn chat_finished_well(reason: &str) -> bool {
+    matches!(reason, "stop" | "tool_calls")
+}
+
+impl SseDecoder for ChatDecoder {
+    fn event(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> ControlFlow<()> {
+        if data == "[DONE]" {
+            self.done = true;
+            return ControlFlow::Break(());
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            return ControlFlow::Continue(());
+        };
+        if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string());
+            self.error = Some(turn_end::provider_error(&message));
+            return ControlFlow::Break(());
+        }
+        // El último fragmento trae el uso (con `stream_options.include_usage`).
+        if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
+            out.push(StreamEvent::Usage(chat_usage(usage)));
+        }
+        // OpenRouter repite el motivo en el fragmento del uso: un corte no se
+        // olvida aunque después llegue otro.
+        if let Some(reason) = chunk
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            && self.finish_reason.as_deref().is_none_or(chat_finished_well)
+        {
+            self.finish_reason = Some(reason.to_string());
+        }
+        let Some(delta) = chunk.pointer("/choices/0/delta") else {
+            return ControlFlow::Continue(());
+        };
+        if let Some(text) = delta.get("content").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            out.push(StreamEvent::TextDelta(text.to_string()));
+        }
+        if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+            self.refusal.push_str(refusal);
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for call in tool_calls {
+                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let entry = self.calls.entry(index).or_default();
+                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    entry.id = id.to_string();
+                }
+                if let Some(function) = call.get("function") {
+                    if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        entry.name.push_str(name);
+                    }
+                    if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+                        entry.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn finish(self, _out: &mut Vec<StreamEvent>) -> Result<Vec<ToolCall>, Failure> {
+        if let Some(error) = self.error {
+            return Err(Failure::Reason(error));
+        }
+        if let Some(reason) = self
+            .finish_reason
+            .as_deref()
+            .filter(|r| !chat_finished_well(r))
+        {
+            return Err(Failure::Reason(match reason {
+                "length" => turn_end::TOKEN_LIMIT.into(),
+                "content_filter" => turn_end::SAFETY_FILTER.into(),
+                "error" => "El proveedor interrumpió la respuesta con un error".into(),
+                other => turn_end::unknown_reason(other),
+            }));
+        }
+        if !self.done {
+            return Err(Failure::Unfinished);
+        }
+        if self.finish_reason.is_none() {
+            return Err(turn_end::missing_reason());
+        }
+        if !self.refusal.is_empty() {
+            return Err(refused(&self.refusal));
+        }
+        self.calls
+            .into_values()
+            // Una entrada sin nada no es una llamada.
+            .filter(|c| !(c.id.is_empty() && c.name.is_empty() && c.arguments.is_empty()))
+            .map(|call| {
+                let id = if call.id.is_empty() {
+                    crate::db::new_id()
+                } else {
+                    call.id
+                };
+                turn_end::text_call(id, call.name, &call.arguments)
+            })
+            .collect()
+    }
+}
+
+/// El modelo contestó con una negativa en lugar de con la respuesta.
+fn refused(explanation: &str) -> Failure {
+    Failure::Reason(format!("{}: {explanation}", turn_end::REFUSAL))
 }
 
 // ------------------------------------------------------------------ Responses API
@@ -564,76 +622,341 @@ pub(crate) fn responses_stream(
             }
         };
 
-        let mut events = sse_events(response);
-        while let Some(event) = events.next().await {
-            let event = match event {
-                Ok(e) => e,
-                Err(e) => {
-                    yield StreamEvent::Error(e);
-                    break;
-                }
-            };
-            let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
-                continue;
-            };
-            match data.get("type").and_then(Value::as_str).unwrap_or_default() {
-                "response.output_text.delta" => {
-                    if let Some(delta) = data.get("delta").and_then(Value::as_str)
-                        && !delta.is_empty()
-                    {
-                        yield StreamEvent::TextDelta(delta.to_string());
-                    }
-                }
-                "response.output_item.done" => {
-                    let item = &data["item"];
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let raw = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-                        let arguments = if raw.trim().is_empty() {
-                            json!({})
-                        } else {
-                            serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
-                        };
-                        yield StreamEvent::ToolCall(ToolCall {
-                            id: item
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                                .unwrap_or_else(crate::db::new_id),
-                            name: item.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
-                            arguments,
-                            thought_signature: None,
-                        });
-                    }
-                }
-                "response.failed" | "response.incomplete" => {
-                    let message = data
-                        .pointer("/response/error/message")
-                        .or_else(|| data.pointer("/response/incomplete_details/reason"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("La respuesta no se completó")
-                        .to_string();
-                    yield StreamEvent::Error(message);
-                    break;
-                }
-                "error" => {
-                    let message = data
-                        .get("message")
-                        .or_else(|| data.pointer("/error/message"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Error de streaming")
-                        .to_string();
-                    yield StreamEvent::Error(message);
-                    break;
-                }
-                "response.completed" => {
-                    if let Some(usage) = data.pointer("/response/usage") {
-                        yield StreamEvent::Usage(responses_usage(usage));
-                    }
-                    break;
-                }
-                _ => {}
-            }
+        let mut reply = turn_end::decode(sse_events(response), ResponsesDecoder::default());
+        while let Some(event) = reply.next().await {
+            yield event;
         }
-        yield StreamEvent::Done;
     })
+}
+
+/// Lee el stream de la Responses API. La respuesta sólo está completa con
+/// `response.completed`.
+#[derive(Default)]
+struct ResponsesDecoder {
+    /// Llegó `response.completed`.
+    completed: bool,
+    failure: Option<String>,
+    refusal: String,
+    /// Llamadas terminadas: (id, nombre, argumentos).
+    calls: Vec<(String, String, String)>,
+    /// Nombre de una llamada que la API marcó como incompleta.
+    cut_call: Option<String>,
+}
+
+impl SseDecoder for ResponsesDecoder {
+    fn event(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> ControlFlow<()> {
+        let Ok(data) = serde_json::from_str::<Value>(data) else {
+            return ControlFlow::Continue(());
+        };
+        let text = |pointer: &str| data.pointer(pointer).and_then(Value::as_str);
+        // Los tres finales traen el uso: lo gastado se registra aunque falle.
+        let mut usage = || {
+            if let Some(usage) = data.pointer("/response/usage").filter(|u| u.is_object()) {
+                out.push(StreamEvent::Usage(responses_usage(usage)));
+            }
+        };
+        match text("/type").unwrap_or_default() {
+            "response.output_text.delta" => {
+                if let Some(delta) = text("/delta").filter(|d| !d.is_empty()) {
+                    out.push(StreamEvent::TextDelta(delta.to_string()));
+                }
+            }
+            "response.refusal.delta" => self.refusal.push_str(text("/delta").unwrap_or_default()),
+            "response.output_item.done" => {
+                if text("/item/type") == Some("function_call") {
+                    let name = text("/item/name").unwrap_or_default().to_string();
+                    if text("/item/status") == Some("incomplete") {
+                        self.cut_call = Some(name);
+                    } else {
+                        let id = text("/item/call_id")
+                            .map(str::to_string)
+                            .unwrap_or_else(crate::db::new_id);
+                        let arguments = text("/item/arguments").unwrap_or_default().to_string();
+                        self.calls.push((id, name, arguments));
+                    }
+                }
+            }
+            "response.completed" => {
+                usage();
+                self.completed = true;
+                return ControlFlow::Break(());
+            }
+            "response.incomplete" => {
+                usage();
+                self.failure = Some(match text("/response/incomplete_details/reason") {
+                    Some("max_output_tokens") => turn_end::TOKEN_LIMIT.into(),
+                    Some("content_filter") => turn_end::SAFETY_FILTER.into(),
+                    Some(other) => turn_end::unknown_reason(other),
+                    None => "La respuesta no se completó".into(),
+                });
+                return ControlFlow::Break(());
+            }
+            "response.failed" => {
+                usage();
+                let message = text("/response/error/message").unwrap_or("la respuesta falló");
+                self.failure = Some(turn_end::provider_error(message));
+                return ControlFlow::Break(());
+            }
+            "error" => {
+                let message = text("/message")
+                    .or_else(|| text("/error/message"))
+                    .unwrap_or("Error de streaming");
+                self.failure = Some(turn_end::provider_error(message));
+                return ControlFlow::Break(());
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn finish(self, _out: &mut Vec<StreamEvent>) -> Result<Vec<ToolCall>, Failure> {
+        if let Some(failure) = self.failure {
+            return Err(Failure::Reason(failure));
+        }
+        if !self.completed {
+            return Err(Failure::Unfinished);
+        }
+        if !self.refusal.is_empty() {
+            return Err(refused(&self.refusal));
+        }
+        if let Some(name) = self.cut_call {
+            return Err(turn_end::cut_call(&name));
+        }
+        self.calls
+            .into_iter()
+            .map(|(id, name, raw)| turn_end::text_call(id, name, &raw))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::turn_end::testing::{Reply, collect, run, run_dropped};
+
+    // ---------------------------------------------------------- Chat Completions
+
+    fn chunk(delta: Value, finish: Value) -> String {
+        json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] }).to_string()
+    }
+
+    fn text_chunk(text: &str) -> String {
+        chunk(json!({ "content": text }), Value::Null)
+    }
+
+    fn call_chunk(name: &str, arguments: &str) -> String {
+        let call = json!({ "index": 0, "id": "call_1",
+            "function": { "name": name, "arguments": arguments } });
+        chunk(json!({ "tool_calls": [call] }), Value::Null)
+    }
+
+    fn finish(reason: &str) -> String {
+        chunk(json!({}), json!(reason))
+    }
+
+    fn chat(events: &[&str]) -> Reply {
+        run(ChatDecoder::default(), events)
+    }
+
+    #[test]
+    fn chat_reply_with_done_is_complete() {
+        let call = call_chunk("read_file", r#"{"path":"a.rs"}"#);
+        let usage = r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
+        let reply = chat(&[&text_chunk("Hola"), &call, &finish("tool_calls"), usage, "[DONE]"]);
+        assert_eq!(reply.complete().text, "Hola");
+        assert_eq!(reply.calls[0].arguments, json!({ "path": "a.rs" }));
+        assert_eq!(reply.usage[0].output, 2);
+        // Sin parámetros; y OpenRouter repite el motivo junto al uso.
+        let call = call_chunk("update_todos", "");
+        let stop = finish("stop");
+        let reply = chat(&[&call, &stop, &stop, "[DONE]"]);
+        assert_eq!(reply.complete().calls[0].arguments, json!({}));
+        // `"error": null` no es un error.
+        let null = r#"{"error":null,"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}"#;
+        chat(&[null, "[DONE]"]).complete();
+    }
+
+    #[test]
+    fn chat_cuts_and_blocks_are_errors_without_tool_calls() {
+        let text = text_chunk("Hola");
+        let call = call_chunk("read_file", r#"{"path":"a.rs"}"#);
+        for (reason, expected) in [
+            ("length", turn_end::TOKEN_LIMIT),
+            ("content_filter", turn_end::SAFETY_FILTER),
+            ("error", "interrumpió"),
+            ("motivo_nuevo", "motivo_nuevo"),
+        ] {
+            let end = finish(reason);
+            let reply = chat(&[&text, &call, &end, "[DONE]"]);
+            assert!(reply.failure().contains(expected), "{reason}: {reply:?}");
+            assert_eq!(reply.text, "Hola");
+        }
+        // Un final normal posterior no tapa el corte.
+        let reply = chat(&[&text, &finish("length"), &finish("stop"), "[DONE]"]);
+        assert_eq!(reply.failure(), turn_end::TOKEN_LIMIT);
+        // Error de OpenRouter a mitad de la respuesta.
+        let error = r#"{"error":{"code":502,"message":"Provider disconnected"},"choices":[{"delta":{"content":""},"finish_reason":"error"}]}"#;
+        let reply = chat(&[&text, &call, error]);
+        assert!(reply.failure().contains("Provider disconnected"));
+        let refusal = chunk(json!({ "refusal": "No puedo." }), Value::Null);
+        let reply = chat(&[&refusal, &finish("stop"), "[DONE]"]);
+        assert!(reply.failure().contains("No puedo."));
+    }
+
+    #[test]
+    fn chat_stream_without_done_is_not_complete() {
+        let text = text_chunk("Hola");
+        let call = call_chunk("read_file", r#"{"path":"a.rs"}"#);
+        let stop = finish("stop");
+        for events in [
+            &[][..],
+            &[text.as_str()],
+            &[&text, &call],
+            &[&text, &call, &stop],
+            // `[DONE]` cortado a medias.
+            &[&text, &stop, "[DON"],
+        ] {
+            assert!(chat(events).failure().contains("se cerró antes"), "{events:?}");
+        }
+        let reply = run_dropped(ChatDecoder::default(), &[&text], "reset");
+        assert!(reply.failure().contains("reset"));
+        assert!(chat(&[&text, "[DONE]"]).failure().contains("sin indicar"));
+    }
+
+    #[test]
+    fn chat_broken_arguments_never_run_as_empty_ones() {
+        let stop = finish("tool_calls");
+        for raw in [r#"{"path":"a"#, "[1]", "null"] {
+            let call = call_chunk("read_file", raw);
+            let reply = chat(&[&call, &stop, "[DONE]"]);
+            assert!(reply.failure().contains("argumentos no válidos"), "{raw}");
+        }
+        let nameless = call_chunk("", "{}");
+        assert!(chat(&[&nameless, &stop, "[DONE]"]).failure().contains("sin nombre"));
+    }
+
+    // ------------------------------------------------------------- Responses API
+
+    const DELTA: &str = r#"{"type":"response.output_text.delta","delta":"Hola"}"#;
+
+    fn item(arguments: &str, status: &str) -> String {
+        json!({ "type": "response.output_item.done", "item": {
+            "type": "function_call", "call_id": "call_1", "name": "read_file",
+            "arguments": arguments, "status": status } })
+        .to_string()
+    }
+
+    fn end(kind: &str, extra: Value) -> String {
+        let mut response = json!({ "usage": { "input_tokens": 4, "output_tokens": 2 } });
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            response[key.as_str()] = value.clone();
+        }
+        json!({ "type": kind, "response": response }).to_string()
+    }
+
+    fn responses(events: &[&str]) -> Reply {
+        run(ResponsesDecoder::default(), events)
+    }
+
+    #[test]
+    fn responses_reply_with_completed_is_complete() {
+        let call = item(r#"{"path":"a.rs"}"#, "completed");
+        let done = end("response.completed", json!({}));
+        let reply = responses(&[DELTA, &call, &done]);
+        assert_eq!(reply.complete().text, "Hola");
+        assert_eq!(reply.calls[0].arguments, json!({ "path": "a.rs" }));
+        assert_eq!(reply.usage[0].output, 2);
+    }
+
+    #[test]
+    fn responses_cuts_and_blocks_are_errors_without_tool_calls() {
+        let call = item(r#"{"path":"a.rs"}"#, "completed");
+        for (reason, expected) in [
+            ("max_output_tokens", turn_end::TOKEN_LIMIT),
+            ("content_filter", turn_end::SAFETY_FILTER),
+            ("max_messages", "max_messages"),
+        ] {
+            let details = json!({ "incomplete_details": { "reason": reason } });
+            let done = end("response.incomplete", details);
+            let reply = responses(&[DELTA, &call, &done]);
+            assert!(reply.failure().contains(expected), "{reason}: {reply:?}");
+            // Lo gastado se registra igual.
+            assert_eq!(reply.usage[0].output, 2);
+        }
+        let failed = end("response.failed", json!({ "error": { "message": "boom" } }));
+        assert!(responses(&[DELTA, &call, &failed]).failure().contains("boom"));
+        let error = r#"{"type":"error","message":"roto"}"#;
+        assert!(responses(&[DELTA, &call, error]).failure().contains("roto"));
+        let refusal = r#"{"type":"response.refusal.delta","delta":"No puedo."}"#;
+        let done = end("response.completed", json!({}));
+        assert!(responses(&[refusal, &done]).failure().contains("No puedo."));
+    }
+
+    #[test]
+    fn responses_stream_without_completed_is_not_complete() {
+        let call = item(r#"{"path":"a.rs"}"#, "completed");
+        for events in [
+            &[][..],
+            &[DELTA],
+            &[DELTA, &call],
+            &[DELTA, &call, "[DONE]"],
+        ] {
+            assert!(responses(events).failure().contains("se cerró antes"), "{events:?}");
+        }
+        let reply = run_dropped(ResponsesDecoder::default(), &[DELTA], "reset");
+        assert!(reply.failure().contains("reset"));
+    }
+
+    #[test]
+    fn responses_broken_or_cut_calls_never_run() {
+        let done = end("response.completed", json!({}));
+        for raw in [r#"{"path":"a"#, "[1]"] {
+            let call = item(raw, "completed");
+            assert!(responses(&[&call, &done]).failure().contains("argumentos no válidos"));
+        }
+        let call = item(r#"{"path":"a.rs"}"#, "incomplete");
+        assert!(responses(&[&call, &done]).failure().contains("cortada"));
+    }
+
+    // ---------------------------------------------------------- sobre HTTP real
+
+    /// Sirve una vez, en local, un cuerpo SSE y cierra la conexión sin más.
+    fn serve_once(events: &[String]) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let body: String = events.iter().map(|e| format!("data: {e}\r\n\r\n")).collect();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            // Se lee la petición entera antes de responder y cerrar.
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.ends_with(b"{}") {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                        Connection: close\r\n\r\n";
+            socket.write_all(format!("{head}{body}").as_bytes()).unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_clean_close_over_http_is_not_a_complete_reply() {
+        let chat = |url| chat_completions_stream(url, "x".into(), Vec::new(), json!({}));
+        let call = call_chunk("read_file", r#"{"path":"a.rs"}"#);
+        let mut events = vec![text_chunk("Hola"), call, finish("stop")];
+        let reply = collect(chat(serve_once(&events))).await;
+        assert!(reply.failure().contains("se cerró antes"));
+        assert_eq!(reply.text, "Hola");
+        events.push("[DONE]".into());
+        let reply = collect(chat(serve_once(&events))).await;
+        assert_eq!(reply.complete().calls.len(), 1);
+
+        let url = serve_once(&[DELTA.to_string()]);
+        let reply = collect(responses_stream(url, "x".into(), json!({}))).await;
+        assert!(reply.failure().contains("se cerró antes"));
+    }
 }

@@ -289,7 +289,8 @@ fn delete_pending(conn: &Connection, conversation_id: &str) -> DbResult<()> {
 
 /// ¿Llegó una respuesta con la que sustituir lo anterior? Cuenta un texto (que
 /// no sea el que precede a una herramienta) o un artefacto. Pensar o pedir una
-/// herramienta no basta: al detener ahí todavía no hay respuesta.
+/// herramienta no basta: al detener ahí todavía no hay respuesta. Tampoco una
+/// respuesta cortada.
 fn has_reply(conn: &Connection, conversation_id: &str, backup: &Backup) -> DbResult<bool> {
     let artifacts = artifact_rows(conn, conversation_id)?;
     Ok(message_rows(conn, conversation_id)?
@@ -297,7 +298,9 @@ fn has_reply(conn: &Connection, conversation_id: &str, backup: &Backup) -> DbRes
         .filter(|m| !backup.kept.contains(&m.id) && Role::parse(&m.role) == Role::Assistant)
         .any(|m| {
             let body = MessageBody::from_json(&m.content);
-            (!body.text.trim().is_empty() && body.tool_calls.is_empty())
+            (!body.text.trim().is_empty()
+                && body.tool_calls.is_empty()
+                && body.incomplete.is_none())
                 || artifacts.iter().any(|a| a.message_id == m.id)
         }))
 }
@@ -593,6 +596,18 @@ mod tests {
         db.begin_rewind(&id, &second, None, None).unwrap();
         add(Role::Assistant, "a medi");
         assert_eq!(db.settle_rewind(&id, true).unwrap(), Rewind::Restored);
+        assert_eq!(snapshot(&db, &id), before);
+
+        // Una respuesta marcada como cortada no cuenta ni sin aviso de fallo.
+        db.begin_rewind(&id, &second, None, None).unwrap();
+        let cut = MessageBody {
+            text: "a medi".into(),
+            incomplete: Some("cortada".into()),
+            ..Default::default()
+        };
+        db.insert_message(&id, Role::Assistant, &cut, None, None)
+            .unwrap();
+        assert_eq!(db.settle_rewind(&id, false).unwrap(), Rewind::Restored);
         assert_eq!(snapshot(&db, &id), before);
 
         // La app se cierra durante la respuesta.

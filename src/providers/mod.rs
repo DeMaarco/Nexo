@@ -10,6 +10,7 @@ pub mod gemini;
 pub mod image_options;
 pub mod openai;
 pub mod openrouter;
+mod turn_end;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1078,6 +1079,34 @@ async fn maybe_compact(
     }
 }
 
+/// Lo que se guarda de una respuesta, si algo. Al detenerla o si falla, sus
+/// llamadas se descartan: no se van a ejecutar y quedarían sin resultado. El
+/// texto a medias se conserva marcado, para no darlo por completo. Si el turno
+/// ya iba por un paso posterior (`continuing`), la marca se guarda aun sin
+/// texto: lo anterior no es la respuesta entera.
+fn reply_body(
+    text: String,
+    mut tool_calls: Vec<ToolCall>,
+    stopped: bool,
+    error: Option<&str>,
+    continuing: bool,
+) -> Option<crate::db::models::MessageBody> {
+    if stopped || error.is_some() {
+        tool_calls.clear();
+    }
+    let cut_turn = continuing && error.is_some();
+    if text.is_empty() && tool_calls.is_empty() && !stopped && !cut_turn {
+        return None;
+    }
+    Some(crate::db::models::MessageBody {
+        text,
+        tool_calls,
+        stopped,
+        incomplete: error.filter(|_| !stopped).map(str::to_string),
+        ..Default::default()
+    })
+}
+
 /// Ejecuta un turno completo: streaming, persistencia, herramientas y re-envío.
 pub async fn run_agent(
     config: AgentConfig,
@@ -1109,7 +1138,7 @@ pub async fn run_agent(
     };
 
     let system = executor.system_prompt();
-    for _ in 0..MAX_AGENT_STEPS {
+    for step in 0..MAX_AGENT_STEPS {
         maybe_compact(&config, &system, &tools, &events).await;
         let history = match build_history(
             &config.db,
@@ -1135,7 +1164,7 @@ pub async fn run_agent(
             .await;
         let mut stream = provider.chat_stream(request);
         let mut text = String::new();
-        let mut calls = Vec::new();
+        let mut received = Vec::new();
         let mut error = None;
         let mut stopped = false;
         loop {
@@ -1160,7 +1189,7 @@ pub async fn run_agent(
                     text.push_str(&delta);
                     let _ = events.send(AgentEvent::Delta(delta)).await;
                 }
-                StreamEvent::ToolCall(call) => calls.push(call),
+                StreamEvent::ToolCall(call) => received.push(call),
                 StreamEvent::Usage(usage) => {
                     let _ = config.db.record_usage(
                         config.provider,
@@ -1176,28 +1205,18 @@ pub async fn run_agent(
         }
 
         drop(stream);
-        // Al detener a mitad o si falla la respuesta, las llamadas recibidas se
-        // descartan: no se van a ejecutar y quedarían sin resultado. El texto
-        // detenido se guarda marcado como tal.
-        if stopped || error.is_some() {
-            calls.clear();
-        }
-        if !calls.is_empty() {
-            let mut used = used_call_ids(&config.db, &config.conversation_id);
-            let prefix = match config.provider {
-                ProviderKind::Gemini => gemini::LOCAL_ID_PREFIX,
-                _ => "call_",
-            };
-            make_call_ids_unique(&mut calls, &mut used, prefix);
-        }
         let mut assistant_id = None;
-        if !text.is_empty() || !calls.is_empty() || stopped {
-            let body = MessageBody {
-                text,
-                tool_calls: calls.clone(),
-                stopped,
-                ..Default::default()
-            };
+        let mut calls = Vec::new();
+        if let Some(mut body) = reply_body(text, received, stopped, error.as_deref(), step > 0) {
+            if !body.tool_calls.is_empty() {
+                let mut used = used_call_ids(&config.db, &config.conversation_id);
+                let prefix = match config.provider {
+                    ProviderKind::Gemini => gemini::LOCAL_ID_PREFIX,
+                    _ => "call_",
+                };
+                make_call_ids_unique(&mut body.tool_calls, &mut used, prefix);
+                calls = body.tool_calls.clone();
+            }
             match config.db.insert_message(
                 &config.conversation_id,
                 Role::Assistant,
@@ -1320,6 +1339,34 @@ mod tests {
         assert_eq!(history[3].text(), "x");
         // Repetir el arreglo no cambia nada.
         assert_eq!(shape(&close_pending_tool_calls(history.clone())), shape(&history));
+    }
+
+    #[test]
+    fn a_cut_reply_is_kept_marked_and_runs_nothing() {
+        let reply = |text: &str, stopped, error| {
+            reply_body(text.into(), vec![call("a")], stopped, error, false)
+        };
+        let body = reply("a medi", false, Some("cortada")).unwrap();
+        assert!(body.tool_calls.is_empty());
+        assert_eq!(body.incomplete.as_deref(), Some("cortada"));
+        // Sigue marcada al guardarla, y el modelo lo sabe.
+        let saved = crate::db::models::MessageBody::from_json(&body.to_json());
+        assert_eq!(saved.incomplete.as_deref(), Some("cortada"));
+        assert!(saved.context_text().starts_with("a medi\n["));
+        assert!(saved.context_text().contains("incompleta"));
+        // Sin texto no queda nada que guardar, salvo que el turno ya hubiera
+        // avanzado: entonces lo anterior no puede parecer la respuesta entera.
+        assert!(reply("", false, Some("cortada")).is_none());
+        let later = reply_body(String::new(), Vec::new(), false, Some("cortada"), true).unwrap();
+        assert_eq!(later.incomplete.as_deref(), Some("cortada"));
+        assert!(later.context_text().contains("incompleta"));
+        assert!(reply_body(String::new(), Vec::new(), false, None, true).is_none());
+        // Lo detenido por el usuario no es un fallo.
+        let stopped = reply("a", true, Some("x")).unwrap();
+        assert!(stopped.stopped && stopped.incomplete.is_none() && stopped.tool_calls.is_empty());
+        let complete = reply("a", false, None).unwrap();
+        assert!(complete.incomplete.is_none() && complete.tool_calls.len() == 1);
+        assert!(!complete.to_json().contains("incomplete"));
     }
 
     #[test]

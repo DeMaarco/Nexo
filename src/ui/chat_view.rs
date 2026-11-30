@@ -1655,7 +1655,7 @@ impl ChatView {
                     self.reload_messages(cx);
                     if restored {
                         self.notice = Some(
-                            "La respuesta nueva no llegó: la conversación vuelve a estar como antes"
+                            "La respuesta nueva no llegó completa: la conversación vuelve a estar como antes"
                                 .into(),
                         );
                         self.reopen_failed_edit(cx);
@@ -3649,18 +3649,28 @@ impl ChatView {
                             cx,
                         ));
                     }
-                    let mut row = Self::action_row(&group, end.last || end.stopped, buttons);
-                    if end.stopped {
+                    // Una respuesta a medias se señala siempre, no sólo al
+                    // pasar por encima.
+                    let mark = if end.stopped {
+                        Some((icon::STOP, "Detenida".to_string()))
+                    } else {
+                        end.incomplete
+                            .as_ref()
+                            .map(|reason| (icon::WARNING, format!("Incompleta · {reason}")))
+                    };
+                    let mut row = Self::action_row(&group, end.last || mark.is_some(), buttons);
+                    if let Some((glyph, label)) = mark {
                         row = row.child(
                             div()
                                 .ml(px(4.))
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(5.))
                                 .text_size(px(11.5))
                                 .text_color(theme::faint())
-                                .child(icon_glyph(icon::STOP, 11., theme::faint()))
-                                .child("Detenida"),
+                                .child(icon_glyph(glyph, 11., theme::faint()))
+                                .child(div().min_w_0().truncate().child(label)),
                         );
                     }
                     body.push(row.mt(px(-8.)).into_any_element());
@@ -4149,6 +4159,8 @@ struct TurnEnd {
     /// Es el último turno de la conversación.
     last: bool,
     stopped: bool,
+    /// Motivo por el que la respuesta quedó cortada.
+    incomplete: Option<String>,
 }
 
 /// Fin de cada turno del agente, por id de su último mensaje. Un turno va de
@@ -4166,6 +4178,7 @@ fn turn_ends(messages: &[Message], running: Option<&str>) -> HashMap<String, Tur
                     text: texts.join("\n\n"),
                     last: is_last,
                     stopped: message.body.stopped,
+                    incomplete: message.body.incomplete.clone(),
                 },
             );
         }

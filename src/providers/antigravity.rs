@@ -1003,6 +1003,33 @@ impl TurnState {
     }
 }
 
+/// Un turno sólo está completo si acaba con `end_turn`.
+fn stop_failure(result: &Value) -> Option<String> {
+    match result.get("stopReason").and_then(Value::as_str) {
+        Some("end_turn") => None,
+        Some("max_tokens") => Some(turn_end::TOKEN_LIMIT.into()),
+        Some("max_turn_requests") => {
+            Some("Antigravity cortó el turno al llegar a su máximo de pasos".into())
+        }
+        Some("refusal") => Some(turn_end::REFUSAL.into()),
+        Some("cancelled") => Some("Antigravity canceló el turno antes de terminar".into()),
+        Some(other) => Some(turn_end::unknown_reason(other)),
+        None => Some("Antigravity terminó el turno sin indicar el motivo".into()),
+    }
+}
+
+/// Por qué falló el turno, si falló. Lo que detiene el usuario no es un fallo.
+fn turn_failure(outcome: &Result<Value, String>, stopped: bool) -> Option<String> {
+    if stopped {
+        return None;
+    }
+    match outcome {
+        Ok(result) => stop_failure(result),
+        Err(error) if error.is_empty() => Some("Antigravity no pudo terminar el turno".into()),
+        Err(error) => Some(error.clone()),
+    }
+}
+
 /// Ejecuta un turno de la conversación con Antigravity y guarda la respuesta.
 pub async fn run_turn(
     config: AgentConfig,
@@ -1116,13 +1143,14 @@ async fn turn(
     )?;
 
     let mut state = TurnState::new();
-    let save = |state: &TurnState, done: bool| {
+    let save = |state: &TurnState, done: bool, incomplete: Option<&str>| {
         let body = MessageBody {
             text: state.text.clone(),
             steps: state.steps.clone(),
             plan: state.plan.clone(),
             elapsed_ms: done.then(|| state.now_ms()),
             stopped: config.cancel.is_cancelled(),
+            incomplete: incomplete.map(str::to_string),
             ..Default::default()
         };
         let _ = config.db.update_message_body(&message_id, &body);
@@ -1170,11 +1198,15 @@ async fn turn(
                 if params.get("sessionId").and_then(Value::as_str) != Some(session_id.as_str()) {
                     continue;
                 }
-                if method == "session/request_permission" {
+                let sent = if method == "session/request_permission" {
                     let answer = decide_permission(&params, &settings, &config.cancel, events).await;
-                    client.respond(id, answer).await?;
+                    client.respond(id, answer).await
                 } else {
-                    client.respond_error(id, "Nexo no admite esta solicitud").await?;
+                    client.respond_error(id, "Nexo no admite esta solicitud").await
+                };
+                // Salir con `?` dejaría lo escrito sin guardar ni marcar.
+                if let Err(error) = sent {
+                    break Err(error);
                 }
             }
             Incoming::Notification { method, params } => {
@@ -1236,7 +1268,7 @@ async fn turn(
                                     })
                                     .await;
                             }
-                            save(&state, false);
+                            save(&state, false, None);
                         }
                     }
                     Some("plan") => {
@@ -1257,7 +1289,7 @@ async fn turn(
                             .collect();
                         if !items.is_empty() {
                             state.plan = items.iter().map(PlanItem::to_saved).collect();
-                            save(&state, false);
+                            save(&state, false, None);
                             let _ = events.send(AgentEvent::Plan(items)).await;
                         }
                     }
@@ -1276,25 +1308,18 @@ async fn turn(
     };
 
     let stopped = config.cancel.is_cancelled();
-    let mut failure = None;
-    match &outcome {
-        Ok(result) => {
-            let _ = config.db.record_usage(
-                PROVIDER,
-                &config.model,
-                config.mode.as_str(),
-                Some(&config.conversation_id),
-                &usage_from(result),
-            );
-            if result.get("stopReason").and_then(Value::as_str) == Some("refusal") && !stopped {
-                failure = Some("El modelo no quiso responder a este mensaje".to_string());
-            }
-        }
-        Err(error) if !stopped && !error.is_empty() => failure = Some(error.clone()),
-        Err(_) => {}
+    if let Ok(result) = &outcome {
+        let _ = config.db.record_usage(
+            PROVIDER,
+            &config.model,
+            config.mode.as_str(),
+            Some(&config.conversation_id),
+            &usage_from(result),
+        );
     }
+    let failure = turn_failure(&outcome, stopped);
     state.finish();
-    save(&state, true);
+    save(&state, true, failure.as_deref());
     if state.text.trim().is_empty() && state.steps.is_empty() && !stopped {
         config.db.delete_message(&message_id)?;
         let synced = stored_messages.last().map(|m| m.id.as_str());
@@ -1366,7 +1391,10 @@ pub async fn complete_text_with_effort(
                 _ => {}
             }
         };
-        if answer.trim().is_empty() {
+        // Un título o un resumen cortado no sirve.
+        if let Some(failure) = stop_failure(&result) {
+            Err(failure)
+        } else if answer.trim().is_empty() {
             Err("Antigravity no devolvió texto".to_string())
         } else {
             Ok((answer, usage_from(&result)))
@@ -1414,6 +1442,29 @@ mod tests {
         };
         assert_eq!(texts, ["penúltimo", "último"]);
         assert_eq!(result.unwrap()["stopReason"], "end_turn");
+    }
+
+    #[test]
+    fn only_end_turn_completes_a_turn() {
+        let ended = |reason: &str| Ok(json!({ "stopReason": reason }));
+        assert_eq!(turn_failure(&ended("end_turn"), false), None);
+        for (reason, expected) in [
+            ("max_tokens", turn_end::TOKEN_LIMIT),
+            ("max_turn_requests", "máximo de pasos"),
+            ("refusal", turn_end::REFUSAL),
+            ("cancelled", "canceló el turno"),
+            ("motivo_nuevo", "motivo_nuevo"),
+        ] {
+            let failure = turn_failure(&ended(reason), false).expect(reason);
+            assert!(failure.contains(expected), "{failure}");
+            // Si lo detuvo el usuario, no es un fallo.
+            assert_eq!(turn_failure(&ended(reason), true), None);
+        }
+        assert!(turn_failure(&Ok(json!({})), false).unwrap().contains("sin indicar"));
+        let closed = Err("Antigravity se cerró inesperadamente".to_string());
+        assert!(turn_failure(&closed, false).unwrap().contains("inesperadamente"));
+        assert!(turn_failure(&Err(String::new()), false).is_some());
+        assert_eq!(turn_failure(&Err(String::new()), true), None);
     }
 
     #[test]

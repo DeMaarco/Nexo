@@ -204,6 +204,9 @@ pub struct MessageBody {
     /// El usuario detuvo la respuesta antes de que terminara.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// La respuesta se cortó o falló: el motivo. El texto está a medias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<String>,
 }
 
 /// Qué tipo de paso dio el agente.
@@ -301,6 +304,12 @@ impl MessageBody {
                 out.push('\n');
             }
             out.push_str("[El usuario detuvo esta respuesta antes de que terminara]");
+        }
+        if self.incomplete.is_some() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("[Esta respuesta se cortó por un error y está incompleta]");
         }
         out
     }

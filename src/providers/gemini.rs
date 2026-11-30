@@ -1,12 +1,15 @@
 //! Google Gemini: `streamGenerateContent` (SSE) con visión y function calling,
 //! más generación de imágenes con `responseModalities: ["IMAGE"]`.
 
+use std::ops::ControlFlow;
+
 use base64::Engine;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
+use super::turn_end::{Failure, SseDecoder};
 use super::*;
 
 const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -68,76 +71,10 @@ impl LlmProvider for GeminiProvider {
                 }
             };
 
-            let mut usage = TokenUsage::default();
-            let mut events = sse_events(response);
-            while let Some(event) = events.next().await {
-                let event = match event {
-                    Ok(e) => e,
-                    Err(e) => {
-                        yield StreamEvent::Error(e);
-                        break;
-                    }
-                };
-                let Ok(chunk) = serde_json::from_str::<Value>(&event.data) else {
-                    continue;
-                };
-                // Cada fragmento trae el uso acumulado; vale el último.
-                if let Some(meta) = chunk.get("usageMetadata") {
-                    let count = |key: &str| meta.get(key).and_then(Value::as_u64).unwrap_or(0);
-                    let thoughts = count("thoughtsTokenCount");
-                    usage = TokenUsage {
-                        input: count("promptTokenCount"),
-                        cached: count("cachedContentTokenCount"),
-                        output: count("candidatesTokenCount") + thoughts,
-                        reasoning: thoughts,
-                        cost_usd: None,
-                    };
-                }
-                if let Some(error) = chunk.get("error") {
-                    let message = error["message"].as_str().unwrap_or("Error de streaming").to_string();
-                    yield StreamEvent::Error(message);
-                    break;
-                }
-                if let Some(reason) = chunk.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
-                    yield StreamEvent::Error(format!("Solicitud bloqueada: {reason}"));
-                    break;
-                }
-                let parts = chunk
-                    .pointer("/candidates/0/content/parts")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for part in parts {
-                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                        continue;
-                    }
-                    if let Some(text) = part.get("text").and_then(Value::as_str)
-                        && !text.is_empty()
-                    {
-                        yield StreamEvent::TextDelta(text.to_string());
-                    }
-                    if let Some(call) = part.get("functionCall") {
-                        let id = call
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("{LOCAL_ID_PREFIX}{}", crate::db::new_id()));
-                        yield StreamEvent::ToolCall(ToolCall {
-                            id,
-                            name: call["name"].as_str().unwrap_or_default().to_string(),
-                            arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
-                            thought_signature: part
-                                .get("thoughtSignature")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                        });
-                    }
-                }
+            let mut reply = turn_end::decode(sse_events(response), Decoder::default());
+            while let Some(event) = reply.next().await {
+                yield event;
             }
-            if !usage.is_empty() {
-                yield StreamEvent::Usage(usage);
-            }
-            yield StreamEvent::Done;
         })
     }
 
@@ -271,6 +208,141 @@ impl LlmProvider for GeminiProvider {
     }
 }
 
+/// Lee el stream de `streamGenerateContent`. No hay evento de cierre: la
+/// respuesta está completa si un fragmento trae `finishReason: STOP`.
+#[derive(Default)]
+struct Decoder {
+    usage: TokenUsage,
+    finish_reason: Option<String>,
+    error: Option<String>,
+    calls: Vec<ToolCall>,
+    /// Nombre de una llamada que no se puede ejecutar.
+    invalid_call: Option<String>,
+}
+
+impl SseDecoder for Decoder {
+    fn event(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> ControlFlow<()> {
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            return ControlFlow::Continue(());
+        };
+        // Cada fragmento trae el uso acumulado; vale el último.
+        if let Some(meta) = chunk.get("usageMetadata") {
+            let count = |key: &str| meta.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let thoughts = count("thoughtsTokenCount");
+            self.usage = TokenUsage {
+                input: count("promptTokenCount"),
+                cached: count("cachedContentTokenCount"),
+                output: count("candidatesTokenCount") + thoughts,
+                reasoning: thoughts,
+                cost_usd: None,
+            };
+        }
+        if let Some(error) = chunk.get("error") {
+            let message = error["message"].as_str().unwrap_or("Error de streaming");
+            self.error = Some(turn_end::provider_error(message));
+            return ControlFlow::Break(());
+        }
+        if let Some(reason) = chunk
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .filter(|r| *r != "BLOCK_REASON_UNSPECIFIED")
+        {
+            self.error = Some(format!(
+                "Gemini bloqueó la solicitud por sus filtros de contenido ({reason})"
+            ));
+            return ControlFlow::Break(());
+        }
+        // Se sigue leyendo tras el motivo; uno de corte no se olvida.
+        if let Some(reason) = chunk
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .filter(|r| *r != "FINISH_REASON_UNSPECIFIED")
+            && self.finish_reason.as_deref().is_none_or(|r| r == "STOP")
+        {
+            self.finish_reason = Some(reason.to_string());
+        }
+        let parts = chunk
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        for part in parts {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if let Some(text) = part.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                out.push(StreamEvent::TextDelta(text.to_string()));
+            }
+            if let Some(call) = part.get("functionCall") {
+                let name = call["name"].as_str().unwrap_or_default().to_string();
+                // Sin `args`, la herramienta no tiene parámetros.
+                let arguments = match call.get("args") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(args) => args.clone(),
+                };
+                if name.is_empty() || !arguments.is_object() {
+                    self.invalid_call = Some(name);
+                    continue;
+                }
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{LOCAL_ID_PREFIX}{}", crate::db::new_id()));
+                self.calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    thought_signature: part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn finish(self, out: &mut Vec<StreamEvent>) -> Result<Vec<ToolCall>, Failure> {
+        if !self.usage.is_empty() {
+            out.push(StreamEvent::Usage(self.usage));
+        }
+        if let Some(error) = self.error {
+            return Err(Failure::Reason(error));
+        }
+        match self.finish_reason.as_deref() {
+            None => Err(Failure::Unfinished),
+            Some("STOP") => match self.invalid_call {
+                Some(name) => Err(turn_end::invalid_call(&name)),
+                None => Ok(self.calls),
+            },
+            Some(reason) => Err(Failure::Reason(stop_message(reason))),
+        }
+    }
+}
+
+/// Motivo por el que Gemini dejó la respuesta sin terminar.
+fn stop_message(reason: &str) -> String {
+    match reason {
+        "MAX_TOKENS" | "CONTINUATION" => turn_end::TOKEN_LIMIT.into(),
+        "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT" | "ESCALATION" => {
+            format!("{} ({reason})", turn_end::SAFETY_FILTER)
+        }
+        "RECITATION" | "IMAGE_RECITATION" => {
+            format!("Gemini cortó la respuesta porque repetía texto de otras fuentes ({reason})")
+        }
+        "LANGUAGE" => "Gemini cortó la respuesta: no admite ese idioma".into(),
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" => format!(
+            "Gemini cortó la respuesta por una llamada a herramienta no válida ({reason}); \
+             no se ha ejecutado ninguna"
+        ),
+        other => turn_end::unknown_reason(other),
+    }
+}
+
 fn build_body(request: &ChatRequest) -> Value {
     let mut contents: Vec<Value> = Vec::new();
     let mut system = request.system.clone().unwrap_or_default();
@@ -369,4 +441,104 @@ fn build_body(request: &ChatRequest) -> Value {
         body["tools"] = json!([{ "functionDeclarations": declarations }]);
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::turn_end::testing::{Reply, run, run_dropped};
+
+    fn chunk(parts: Value, finish: Option<&str>) -> String {
+        let mut candidate = json!({ "content": { "parts": parts } });
+        if let Some(reason) = finish {
+            candidate["finishReason"] = json!(reason);
+        }
+        json!({ "candidates": [candidate],
+            "usageMetadata": { "promptTokenCount": 4, "candidatesTokenCount": 2 } })
+        .to_string()
+    }
+
+    fn text(finish: Option<&str>) -> String {
+        chunk(json!([{ "text": "Hola" }]), finish)
+    }
+
+    fn call(function: Value, finish: Option<&str>) -> String {
+        chunk(json!([{ "functionCall": function }]), finish)
+    }
+
+    fn read_file() -> Value {
+        json!({ "name": "read_file", "args": { "path": "a.rs" } })
+    }
+
+    fn gemini(events: &[&str]) -> Reply {
+        run(Decoder::default(), events)
+    }
+
+    #[test]
+    fn a_reply_with_stop_is_complete() {
+        let reply = gemini(&[&text(None), &call(read_file(), Some("STOP"))]);
+        assert_eq!(reply.complete().text, "Hola");
+        assert_eq!(reply.calls[0].arguments, json!({ "path": "a.rs" }));
+        assert_eq!(reply.usage[0].output, 2);
+        let reply = gemini(&[&call(json!({ "name": "update_todos" }), Some("STOP"))]);
+        assert_eq!(reply.complete().calls[0].arguments, json!({}));
+        // Tras el final, un corte de red ya no importa.
+        run_dropped(Decoder::default(), &[&text(Some("STOP"))], "reset").complete();
+    }
+
+    #[test]
+    fn cuts_and_blocks_are_errors_without_tool_calls() {
+        for (reason, expected) in [
+            ("MAX_TOKENS", turn_end::TOKEN_LIMIT),
+            ("SAFETY", turn_end::SAFETY_FILTER),
+            ("PROHIBITED_CONTENT", turn_end::SAFETY_FILTER),
+            ("RECITATION", "otras fuentes"),
+            ("MALFORMED_FUNCTION_CALL", "no válida"),
+            ("OTHER", "OTHER"),
+        ] {
+            let end = chunk(json!([]), Some(reason));
+            let reply = gemini(&[&text(None), &call(read_file(), None), &end]);
+            assert!(reply.failure().contains(expected), "{reason}: {reply:?}");
+            assert_eq!(reply.text, "Hola");
+            // Lo gastado se registra igual.
+            assert_eq!(reply.usage[0].output, 2);
+        }
+        // Un `STOP` posterior no tapa el corte.
+        let reply = gemini(&[&text(Some("MAX_TOKENS")), &text(Some("STOP"))]);
+        assert_eq!(reply.failure(), turn_end::TOKEN_LIMIT);
+        let blocked = r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#;
+        assert!(gemini(&[blocked]).failure().contains("bloqueó la solicitud"));
+        let error = r#"{"error":{"message":"boom"}}"#;
+        let reply = gemini(&[&call(read_file(), None), error]);
+        assert!(reply.failure().contains("boom"));
+    }
+
+    #[test]
+    fn a_stream_without_finish_reason_is_not_complete() {
+        let half = text(None);
+        let pending = call(read_file(), None);
+        let unspecified = text(Some("FINISH_REASON_UNSPECIFIED"));
+        for events in [
+            &[][..],
+            &[half.as_str()],
+            &[&half, &pending],
+            &[&unspecified],
+        ] {
+            assert!(gemini(events).failure().contains("se cerró antes"), "{events:?}");
+        }
+        let reply = run_dropped(Decoder::default(), &[&half], "reset");
+        assert!(reply.failure().contains("reset"));
+    }
+
+    #[test]
+    fn broken_calls_stop_every_call() {
+        for broken in [
+            json!({ "name": "read_file", "args": "a.rs" }),
+            json!({ "name": "read_file", "args": [1] }),
+            json!({ "args": {} }),
+        ] {
+            let reply = gemini(&[&call(read_file(), None), &call(broken, Some("STOP"))]);
+            assert!(reply.failure().contains("no se ha ejecutado ninguna"));
+        }
+    }
 }
