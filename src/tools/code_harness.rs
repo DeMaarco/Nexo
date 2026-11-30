@@ -295,9 +295,7 @@ impl CodeToolExecutor {
     }
 
     fn has_subagent(&self) -> bool {
-        self.access
-            .as_ref()
-            .is_some_and(|a| !a.provider.uses_account())
+        self.access.is_some()
     }
 }
 
@@ -410,29 +408,6 @@ impl ToolExecutor for CodeToolExecutor {
                 _ => true,
             })
             .collect()
-    }
-
-    fn codex_settings(&self) -> crate::providers::codex::CodexTurnSettings {
-        let mode = self.mode();
-        let mut instructions = format!(
-            "Responde en el idioma del usuario. En tareas de varios pasos, mantén un plan \
-             actualizado. {}",
-            if mode == PermissionMode::Plan {
-                "Estás en modo plan: no modifiques archivos. Investiga y responde con un plan \
-                 concreto para que el usuario lo apruebe; lo ejecutarás cuando cambie de modo."
-            } else {
-                permissions_note(mode)
-            }
-        );
-        // Codex ya lee AGENTS.md por su cuenta; los demás archivos se le pasan.
-        if let Some((name, text)) = self.instructions.as_ref().filter(|(n, _)| n != "AGENTS.md") {
-            instructions.push_str(&format!("\n\nInstrucciones del proyecto ({name}):\n{text}"));
-        }
-        crate::providers::codex::CodexTurnSettings {
-            cwd: self.guard.root().to_path_buf(),
-            permissions: Some(mode),
-            instructions: Some(instructions),
-        }
     }
 
     fn execute(

@@ -81,23 +81,6 @@ pub async fn complete_once(
     system: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    if access.provider == ProviderKind::ChatGpt {
-        let (text, usage) =
-            crate::providers::codex::complete_text(&access.model, system, prompt).await?;
-        access.record(&usage);
-        return Ok(text);
-    }
-    if access.provider == ProviderKind::GoogleAccount {
-        let (text, usage) = crate::providers::antigravity::complete_text_with_effort(
-            &access.model,
-            None,
-            system,
-            prompt,
-        )
-        .await?;
-        access.record(&usage);
-        return Ok(text);
-    }
     let (text, _) = round(
         access,
         system,
@@ -122,12 +105,6 @@ pub async fn explore(
     task: String,
     events: async_channel::Sender<AgentEvent>,
 ) -> Result<String, String> {
-    if access.provider.uses_account() {
-        return Err(
-            "El subagente no está disponible con una cuenta (ChatGPT o Google); explora directamente"
-                .into(),
-        );
-    }
     let tools: Vec<ToolSpec> = crate::tools::code_harness::tool_specs()
         .into_iter()
         .filter(|t| {

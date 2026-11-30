@@ -143,20 +143,15 @@ impl LlmProvider for OpenAiProvider {
                     let created = model.get("created").and_then(Value::as_i64).unwrap_or(0);
                     // Los modelos `codex` están pensados para programar; los `chat` para conversar.
                     let codex = id.contains("codex");
-                    let chat_only = id.contains("chat-latest") || id.starts_with("chatgpt-");
-                    let reasoning = ["gpt-5", "gpt-6", "gpt-7", "o1", "o3", "o4"]
-                        .iter()
-                        .any(|p| id.starts_with(p))
-                        && !chat_only;
+                    let chat_only = is_chat_only(&id);
+                    let reasoning = is_reasoning_model(&id);
                     (text || image).then(|| {
                         let mut info = ModelInfo::new(id.clone(), id);
                         info.chat = text && !codex;
                         info.code = text && !chat_only;
                         info.image = image;
                         if reasoning {
-                            info.efforts = ["low", "medium", "high", "xhigh"]
-                                .map(String::from)
-                                .to_vec();
+                            info.efforts = DEFAULT_EFFORTS.map(String::from).to_vec();
                         }
                         (created, info)
                     })
@@ -166,6 +161,21 @@ impl LlmProvider for OpenAiProvider {
             Ok(entries.into_iter().map(|(_, m)| m).collect())
         })
     }
+}
+
+/// Niveles de esfuerzo de los modelos con razonamiento: la lista de modelos de
+/// la API no los publica.
+pub(crate) const DEFAULT_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+fn is_chat_only(id: &str) -> bool {
+    id.contains("chat-latest") || id.starts_with("chatgpt-")
+}
+
+pub(crate) fn is_reasoning_model(id: &str) -> bool {
+    ["gpt-5", "gpt-6", "gpt-7", "o1", "o3", "o4"]
+        .iter()
+        .any(|p| id.starts_with(p))
+        && !is_chat_only(id)
 }
 
 /// Edición con imágenes de referencia (`/v1/images/edits`, multipart). Los
@@ -622,11 +632,16 @@ pub(crate) fn responses_stream(
             }
         };
 
-        let mut reply = turn_end::decode(sse_events(response), ResponsesDecoder::default());
+        let mut reply = decode_responses(response);
         while let Some(event) = reply.next().await {
             yield event;
         }
     })
+}
+
+/// Traduce el streaming de una respuesta ya aceptada.
+pub(crate) fn decode_responses(response: reqwest::Response) -> BoxStream<'static, StreamEvent> {
+    turn_end::decode(sse_events(response), ResponsesDecoder::default())
 }
 
 /// Lee el stream de la Responses API. La respuesta sólo está completa con
@@ -694,7 +709,14 @@ impl SseDecoder for ResponsesDecoder {
             "response.failed" => {
                 usage();
                 let message = text("/response/error/message").unwrap_or("la respuesta falló");
-                self.failure = Some(turn_end::provider_error(message));
+                // El límite del plan de ChatGPT puede llegar a mitad.
+                self.failure = Some(
+                    text("/response/error/code")
+                        .and_then(|code| {
+                            super::chatgpt::plan_error(code, text("/response/error/param"))
+                        })
+                        .unwrap_or_else(|| turn_end::provider_error(message)),
+                );
                 return ControlFlow::Break(());
             }
             "error" => {

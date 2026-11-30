@@ -170,25 +170,6 @@ impl FsGuard {
         resolved.starts_with(&self.root).then_some(resolved)
     }
 
-    /// ¿Es una ruta del proyecto que se puede escribir (ni fuera ni excluida)?
-    pub fn allows_write(&self, requested: &str) -> bool {
-        self.locate(requested)
-            .is_some_and(|path| self.check_excluded(&path).is_ok())
-    }
-
-    /// ¿Es una ruta del proyecto que se puede leer sin preguntar? Quedan fuera
-    /// `.git` y los archivos `.env`, que suelen guardar secretos.
-    pub fn allows_read(&self, requested: &str) -> bool {
-        self.locate(requested).is_some_and(|path| {
-            path.strip_prefix(&self.root).is_ok_and(|rest| {
-                rest.components().all(|c| {
-                    let name = plain_name(&c.as_os_str().to_string_lossy());
-                    name != ".git" && !is_env_file(&name)
-                })
-            })
-        })
-    }
-
     /// Resuelve una ruta existente dentro del workspace.
     pub fn resolve_existing(&self, requested: &str) -> Result<PathBuf, String> {
         let requested = requested.trim();
@@ -356,7 +337,6 @@ mod tests {
             for result in [guard.resolve_existing(path), guard.resolve_for_write(path)] {
                 assert!(result.unwrap_err().starts_with("Ruta de red"), "{path}");
             }
-            assert!(!guard.allows_read(path) && !guard.allows_write(path), "{path}");
         }
         assert!(!guard.is_foreign("src/a.rs"));
         assert!(!guard.is_foreign(&guard.root().to_string_lossy()));
@@ -385,7 +365,6 @@ mod tests {
             "../fuera.txt",
         ] {
             assert!(guard.resolve_for_write(path).is_err(), "{path}");
-            assert!(!guard.allows_write(path), "{path}");
         }
         // El nombre corto de Windows apunta a la misma carpeta, si el disco lo crea.
         if dir.join("GIT~1").exists() {
@@ -393,11 +372,6 @@ mod tests {
         }
         assert!(guard.resolve_for_write("src/nuevo.rs").is_ok());
         assert!(guard.resolve_for_write(".github/workflows/ci.yml").is_ok());
-        assert!(guard.allows_write(&dir.join("src/otro.rs").to_string_lossy()));
-        assert!(guard.allows_read("src"));
-        assert!(!guard.allows_read(".git/config"));
-        assert!(!guard.allows_read(".env"));
-        assert!(!guard.allows_read(&dir.join("..").to_string_lossy()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,7 +42,7 @@ use crate::ui::code_widgets::{
 };
 use crate::ui::markdown::render_markdown;
 use crate::ui::selection::{TextSelection, new_group, selectable};
-use crate::ui::usage::{AccountUsage, UsageButton, progress_ring};
+use crate::ui::usage::{PlanBadge, progress_ring};
 use crate::workspace::attachments::{self, PreparedAttachment};
 
 const DEFAULT_TITLE: &str = "Nueva conversación";
@@ -54,7 +54,6 @@ const PERMISSIONS_KEY: &str = "code.permissions";
 /// Eventos que el panel reenvía a su contenedor (usados por el Modo Código).
 pub enum ChatViewEvent {
     Approval(ApprovalRequest),
-    CommandOutput { command: String, output: String },
     /// Comando del harness con salida en vivo (inicio, fragmentos y final).
     CommandStarted { id: String, command: String },
     CommandChunk { id: String, text: String },
@@ -101,8 +100,8 @@ pub struct ChatView {
     move_menu: Option<String>,
     /// Modo de permisos (sólo Modo Código).
     permissions: Option<Entity<PermissionPicker>>,
-    /// Uso de la cuenta de ChatGPT.
-    usage: Entity<UsageButton>,
+    /// Aviso de que se está gastando el plan de ChatGPT.
+    plan_badge: Entity<PlanBadge>,
     /// Qué hace el agente ahora y desde cuándo trabaja.
     activity: Option<String>,
     run_started: Option<Instant>,
@@ -124,9 +123,6 @@ pub struct ChatView {
     awaiting_call: Option<String>,
     /// Tarjetas de herramientas desplegadas.
     expanded_tools: HashSet<String>,
-    /// Pasos del turno en curso (Codex) y el mensaje donde se guardan.
-    pending_steps: Vec<WorkStep>,
-    running_message: Option<String>,
     /// Listas de pasos desplegadas (por mensaje) y pasos con el detalle abierto.
     expanded_steps: HashSet<String>,
     open_step_details: HashSet<String>,
@@ -242,15 +238,13 @@ impl ChatView {
             .detach();
             picker
         });
-        let usage = cx.new(|cx| {
-            UsageButton::new(
-                if mode == ConversationMode::Code {
-                    "usage-code"
-                } else {
-                    "usage-chat"
-                },
-                cx,
-            )
+        let plan_badge = cx.new(|cx| {
+            let id = if mode == ConversationMode::Code {
+                "plan-code"
+            } else {
+                "plan-chat"
+            };
+            PlanBadge::new(id, selection.clone(), cx)
         });
         let mut view = Self {
             mode,
@@ -283,7 +277,7 @@ impl ChatView {
             confirm_delete: None,
             move_menu: None,
             permissions,
-            usage,
+            plan_badge,
             activity: None,
             run_started: None,
             _ticker: None,
@@ -298,8 +292,6 @@ impl ChatView {
             edit_diffs: HashMap::new(),
             awaiting_call: None,
             expanded_tools: HashSet::new(),
-            pending_steps: Vec::new(),
-            running_message: None,
             expanded_steps: HashSet::new(),
             open_step_details: HashSet::new(),
             search_input,
@@ -706,8 +698,7 @@ impl ChatView {
         let db = cx.global::<Db>().clone();
         self.messages = db.messages(&id).unwrap_or_default();
         self.summary = db.summary(&id);
-        // La lista de tareas del harness se reconstruye desde su última llamada;
-        // la de Codex sólo vive mientras dura la sesión.
+        // La lista de tareas se reconstruye desde su última llamada.
         match plan_from_history(&self.messages) {
             Some(plan) => self.plan = plan,
             None if self.running_conversation.as_deref() != Some(id.as_str()) => {
@@ -840,20 +831,7 @@ impl ChatView {
         let Ok(executor) = self.make_executor(cx) else {
             return;
         };
-        // Con una cuenta (ChatGPT, Google), su agente pone sus propias herramientas.
-        let (system, tools) = if self
-            .selection
-            .read(cx)
-            .provider
-            .is_some_and(|p| p.uses_account())
-        {
-            (
-                executor.codex_settings().instructions.unwrap_or_default(),
-                Vec::new(),
-            )
-        } else {
-            (executor.system_prompt(), executor.tools())
-        };
+        let (system, tools) = (executor.system_prompt(), executor.tools());
         let db = cx.global::<Db>().clone();
         self.context_usage = Some(match &self.current {
             Some(id) => context::measure(&db, id, &system, &tools, window),
@@ -1542,7 +1520,6 @@ impl ChatView {
                     self.scroll.scroll_to_bottom();
                 }
             }
-            AgentEvent::SetText(text) => self.pending_text = text,
             AgentEvent::Progress(progress) => {
                 self.pending_progress = progress;
                 if showing_run {
@@ -1575,14 +1552,6 @@ impl ChatView {
                     self.plan_open = true;
                 }
             }
-            AgentEvent::Steps { message_id, steps } => {
-                let grew = steps.len() > self.pending_steps.len();
-                self.running_message = Some(message_id);
-                self.pending_steps = steps;
-                if showing_run && grew {
-                    self.scroll.scroll_to_bottom();
-                }
-            }
             AgentEvent::Compacted => {
                 self.notice = Some("Contexto compactado: la parte antigua se ha resumido".into());
             }
@@ -1601,9 +1570,6 @@ impl ChatView {
             }
             AgentEvent::EditApplied { call_id, diff } => {
                 self.edit_diffs.insert(call_id, diff);
-            }
-            AgentEvent::CommandOutput { command, output } => {
-                cx.emit(ChatViewEvent::CommandOutput { command, output })
             }
             AgentEvent::Error(error) => {
                 self.run_failed = true;
@@ -1648,8 +1614,6 @@ impl ChatView {
                 self.awaiting_call = None;
                 self.pending_text.clear();
                 self.pending_progress = None;
-                self.pending_steps.clear();
-                self.running_message = None;
                 self.reload_conversations(cx);
                 if showing_run {
                     self.reload_messages(cx);
@@ -1662,12 +1626,6 @@ impl ChatView {
                     }
                 }
                 cx.emit(ChatViewEvent::Finished);
-                // El turno pudo gastar cuota del plan de ChatGPT.
-                if self.running_model.as_ref().map(|(p, _)| *p) == Some(ProviderKind::ChatGpt)
-                    || self.selection.read(cx).provider == Some(ProviderKind::ChatGpt)
-                {
-                    AccountUsage::refresh_global(cx);
-                }
             }
         }
         cx.notify();
@@ -3147,7 +3105,7 @@ impl ChatView {
         )
     }
 
-    /// Línea de estado mientras el modelo trabaja (preámbulos de Codex).
+    /// Línea de estado mientras se prepara la respuesta.
     fn render_progress(text: &str) -> AnyElement {
         let line = text.trim().lines().last().unwrap_or("").trim().to_string();
         div()
@@ -3162,8 +3120,9 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// Registro de pasos del agente (Codex), en orden. En directo se muestra
-    /// abierto; en un mensaje terminado, plegado tras una línea de resumen.
+    /// Registro de pasos del agente, en orden, plegado tras una línea de
+    /// resumen. Lo guardan las conversaciones hechas con Codex en versiones
+    /// anteriores.
     fn render_steps(
         &self,
         key: &str,
@@ -3866,7 +3825,7 @@ impl ChatView {
                                     .child(picker)
                             }))
                             .children(self.render_context_gauge(cx))
-                            .child(self.usage.clone()),
+                            .child(self.plan_badge.clone()),
                             )
                             .child(if running {
                                 let stopping =
@@ -3955,10 +3914,7 @@ impl Render for ChatView {
                 call_ids.contains(id).then_some((id, m.body.text.as_str()))
             })
             .collect();
-        let turn_ends = turn_ends(
-            &all_messages,
-            showing_run.then_some(self.running_message.as_deref()).flatten(),
-        );
+        let turn_ends = turn_ends(&all_messages);
         // Posición del último mensaje resumido: el separador va justo después.
         let summary_end = self.summary.as_ref().and_then(|s| {
             all_messages
@@ -3968,10 +3924,6 @@ impl Render for ChatView {
         let mut messages: Vec<AnyElement> = Vec::new();
         let mut divider_done = summary_end.is_none();
         for (i, m) in all_messages.iter().enumerate() {
-            // El mensaje que el agente está escribiendo se muestra en directo abajo.
-            if showing_run && self.running_message.as_deref() == Some(m.id.as_str()) {
-                continue;
-            }
             if m.role == Role::Tool
                 && m.body
                     .tool_call_id
@@ -4061,9 +4013,6 @@ impl Render for ChatView {
             .children(messages)
             .when(showing_run, |d| {
                 let mut body: Vec<AnyElement> = Vec::new();
-                if !self.pending_steps.is_empty() {
-                    body.push(self.render_steps("live", &self.pending_steps, None, true, cx));
-                }
                 if let Some(progress) = &self.pending_progress {
                     body.push(Self::render_progress(progress));
                 }
@@ -4164,14 +4113,13 @@ struct TurnEnd {
 }
 
 /// Fin de cada turno del agente, por id de su último mensaje. Un turno va de
-/// un mensaje del usuario al siguiente; `running` (el que se escribe ahora) no
-/// cuenta.
-fn turn_ends(messages: &[Message], running: Option<&str>) -> HashMap<String, TurnEnd> {
+/// un mensaje del usuario al siguiente.
+fn turn_ends(messages: &[Message]) -> HashMap<String, TurnEnd> {
     let mut ends = HashMap::new();
     let mut texts: Vec<&str> = Vec::new();
     let mut last_assistant: Option<&Message> = None;
     let mut close = |texts: &mut Vec<&str>, last: Option<&Message>, is_last: bool| {
-        if let Some(message) = last.filter(|m| Some(m.id.as_str()) != running) {
+        if let Some(message) = last {
             ends.insert(
                 message.id.clone(),
                 TurnEnd {
@@ -4384,13 +4332,11 @@ mod tests {
             message("u2", Role::User, "Otra"),
             stopped,
         ];
-        let ends = turn_ends(&messages, None);
+        let ends = turn_ends(&messages);
         assert_eq!(ends.len(), 2);
         assert_eq!(ends["a2"].text, "Voy a buscar\n\nAquí está");
         assert!(!ends["a2"].last);
         assert!(ends["a3"].last && ends["a3"].stopped);
-        // El mensaje que se está escribiendo no tiene barra todavía.
-        assert!(!turn_ends(&messages, Some("a3")).contains_key("a3"));
     }
 
     #[test]

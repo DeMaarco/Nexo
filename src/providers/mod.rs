@@ -2,8 +2,8 @@
 //! router multi-proveedor (incluida la redirección de generación de imágenes).
 
 pub mod anthropic;
-pub mod antigravity;
-pub mod codex;
+pub mod chatgpt;
+pub mod chatgpt_auth;
 pub mod context;
 pub mod pricing;
 pub mod gemini;
@@ -335,8 +335,7 @@ pub fn create_provider(kind: ProviderKind, api_key: &str) -> Arc<dyn LlmProvider
         ProviderKind::Anthropic => Arc::new(anthropic::AnthropicProvider::new(api_key)),
         ProviderKind::Gemini => Arc::new(gemini::GeminiProvider::new(api_key)),
         ProviderKind::OpenRouter => Arc::new(openrouter::OpenRouterProvider::new(api_key)),
-        ProviderKind::ChatGpt => Arc::new(codex::CodexProvider),
-        ProviderKind::GoogleAccount => Arc::new(antigravity::AntigravityProvider),
+        ProviderKind::ChatGpt => Arc::new(chatgpt::ChatGptProvider),
     }
 }
 
@@ -357,7 +356,7 @@ pub fn resolve_image_target(db: &Db, active: Option<ProviderKind>) -> Result<Ima
             k.provider == kind
                 && k.enabled
                 && (kind.uses_account() || !k.api_key.trim().is_empty())
-                && kind != ProviderKind::Anthropic
+                && kind.suggested_image_model().is_some()
                 && k.default_image_model
                     .as_deref()
                     .is_some_and(|m| !m.trim().is_empty())
@@ -367,7 +366,6 @@ pub fn resolve_image_target(db: &Db, active: Option<ProviderKind>) -> Result<Ima
         ProviderKind::OpenAi,
         ProviderKind::Gemini,
         ProviderKind::OpenRouter,
-        ProviderKind::ChatGpt,
     ]);
     for kind in order {
         if let Some(key) = usable(kind) {
@@ -562,18 +560,6 @@ pub struct PlanItem {
 }
 
 impl PlanItem {
-    pub fn to_saved(&self) -> crate::db::models::SavedPlanItem {
-        crate::db::models::SavedPlanItem {
-            content: self.content.clone(),
-            status: match self.status {
-                PlanStatus::Pending => "pending",
-                PlanStatus::InProgress => "in_progress",
-                PlanStatus::Completed => "completed",
-            }
-            .into(),
-        }
-    }
-
     pub fn from_saved(saved: &crate::db::models::SavedPlanItem) -> Self {
         Self {
             content: saved.content.clone(),
@@ -778,8 +764,6 @@ impl ApprovalRequest {
 pub enum AgentEvent {
     /// Fragmento de texto en streaming.
     Delta(String),
-    /// Sustituye todo el texto en streaming.
-    SetText(String),
     /// Aviso de progreso del modelo (preámbulo); `None` lo retira.
     Progress(Option<String>),
     /// La conversación cambió en SQLite: la UI debe recargarla.
@@ -789,10 +773,6 @@ pub enum AgentEvent {
     EditApplied {
         call_id: String,
         diff: Vec<DiffLine>,
-    },
-    CommandOutput {
-        command: String,
-        output: String,
     },
     /// Comando del Modo Código que empieza a ejecutarse (`id` = llamada).
     CommandStarted {
@@ -818,21 +798,14 @@ pub enum AgentEvent {
     Compacted,
     /// Qué está haciendo el agente ahora (`None` = nada en concreto).
     Activity(Option<String>),
-    /// Lista de tareas del agente (update_todos o el plan de Codex).
+    /// Lista de tareas del agente (update_todos).
     Plan(Vec<PlanItem>),
-    /// Pasos del agente hasta ahora (Codex) y el mensaje donde se guardan.
-    Steps {
-        message_id: String,
-        steps: Vec<crate::db::models::WorkStep>,
-    },
     Finished,
 }
 
 /// Ejecutor de herramientas de un modo (Chat o Código).
 pub trait ToolExecutor: Send + Sync + 'static {
     fn system_prompt(&self) -> String;
-    /// Ajustes para ejecutar el turno con Codex (cuenta de ChatGPT).
-    fn codex_settings(&self) -> codex::CodexTurnSettings;
     fn tools(&self) -> Vec<ToolSpec>;
     fn execute(
         &self,
@@ -1114,19 +1087,6 @@ pub async fn run_agent(
     events: async_channel::Sender<AgentEvent>,
 ) {
     use crate::db::models::MessageBody;
-
-    // La cuenta de ChatGPT se ejecuta a través del agente oficial de Codex.
-    if config.provider == ProviderKind::ChatGpt {
-        let instructions = executor.codex_settings().instructions.unwrap_or_default();
-        maybe_compact(&config, &instructions, &[], &events).await;
-        codex::run_turn(config, executor, events).await;
-        return;
-    }
-    // La cuenta de Google, a través del agente oficial de Antigravity.
-    if config.provider == ProviderKind::GoogleAccount {
-        antigravity::run_turn(config, executor, events).await;
-        return;
-    }
 
     let provider = create_provider(config.provider, &config.api_key);
     provider.prepare().await;

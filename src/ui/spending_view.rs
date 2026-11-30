@@ -15,16 +15,15 @@ use crate::db::Db;
 use crate::db::models::{ModelPrice, ProviderKind, UsageEvent};
 use crate::providers::pricing::{self, PriceSource};
 use crate::ui::app_shell::{TextInput, TextSubmitted, icon, icon_button, icon_glyph, theme, tooltip};
-use crate::ui::usage::{AccountUsage, UsageButton, UsageState, plan_label};
+use crate::ui::usage::manage_usage_link;
 
 /// Orden fijo de proveedores: cada uno conserva su color aunque falten otros.
-const PROVIDERS: [ProviderKind; 6] = [
+const PROVIDERS: [ProviderKind; 5] = [
     ProviderKind::OpenAi,
     ProviderKind::Anthropic,
     ProviderKind::Gemini,
     ProviderKind::OpenRouter,
     ProviderKind::ChatGpt,
-    ProviderKind::GoogleAccount,
 ];
 const CHART_HEIGHT: f32 = 200.;
 const TOP_MODELS: usize = 8;
@@ -37,7 +36,6 @@ fn provider_color(kind: ProviderKind) -> Rgba {
         ProviderKind::Gemini => rgb(0x199e70),
         ProviderKind::OpenRouter => rgb(0xc98500),
         ProviderKind::ChatGpt => rgb(0xd55181),
-        ProviderKind::GoogleAccount => rgb(0x0ca30c),
     }
 }
 
@@ -221,8 +219,6 @@ impl SpendingView {
             make_input("Caché", cx),
             make_input("Salida", cx),
         ];
-        cx.observe(&AccountUsage::global(cx), |_, _, cx| cx.notify())
-            .detach();
         let mut view = Self {
             period: Period::Month,
             metric: Metric::Cost,
@@ -964,53 +960,23 @@ impl SpendingView {
             )
     }
 
-    fn render_chatgpt(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let state = AccountUsage::global(cx).read(cx).state.clone();
-        let UsageState::Ready(limits) = state else {
-            return (self.report.chatgpt_tokens > 0).then(|| {
-                card("Cuenta de ChatGPT", None)
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::muted())
-                            .child(format!(
-                                "{} tokens en el periodo. No tienen coste por token: entran en tu plan.",
-                                short_tokens(self.report.chatgpt_tokens)
-                            )),
-                    )
-                    .into_any_element()
-            });
-        };
-        let plan = limits.plan.as_deref().map(plan_label);
-        Some(
+    fn render_chatgpt(&self) -> Option<AnyElement> {
+        (self.report.chatgpt_tokens > 0).then(|| {
             card(
                 "Cuenta de ChatGPT",
-                plan.map(|p| {
-                    div()
-                        .px(px(6.))
-                        .h(px(18.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::raised())
-                        .text_size(px(11.))
-                        .text_color(theme::muted())
-                        .child(p)
-                        .into_any_element()
-                }),
+                Some(manage_usage_link("plan-spending").into_any_element()),
             )
-            .children(limits.windows.iter().map(UsageButton::render_window))
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(theme::faint())
+                    .text_color(theme::muted())
                     .child(format!(
-                        "{} tokens en el periodo. Con la cuenta no hay coste por token: el uso cuenta contra tu plan.",
+                        "{} tokens en el periodo. No tienen coste por token: cuentan contra tu plan.",
                         short_tokens(self.report.chatgpt_tokens)
                     )),
             )
-            .into_any_element(),
-        )
+            .into_any_element()
+        })
     }
 
     fn render_prices(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1237,7 +1203,7 @@ impl Render for SpendingView {
                     .child(self.render_breakdowns())
                     .child(self.render_tokens())
             })
-            .children(self.render_chatgpt(cx))
+            .children(self.render_chatgpt())
             .child(self.render_prices(cx));
         div()
             .id("spending-scroll")

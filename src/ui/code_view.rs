@@ -39,8 +39,8 @@ const LIVE_TAIL_LINES: usize = 80;
 const MAX_LIVE_BYTES: usize = 200_000;
 
 struct CommandRecord {
-    /// Llamada del harness (los comandos de Codex no tienen).
-    id: Option<String>,
+    /// Llamada del harness.
+    id: String,
     command: String,
     output: String,
     running: bool,
@@ -178,19 +178,10 @@ impl CodeView {
                     }
                     this.running = false;
                 }
-                ChatViewEvent::CommandOutput { command, output } => {
-                    this.commands.push(CommandRecord {
-                        id: None,
-                        command: command.clone(),
-                        output: output.clone(),
-                        running: false,
-                    });
-                    this.terminal_scroll.scroll_to_bottom();
-                }
                 ChatViewEvent::CommandStarted { id, command } => {
                     this.running = true;
                     this.commands.push(CommandRecord {
-                        id: Some(id.clone()),
+                        id: id.clone(),
                         command: command.clone(),
                         output: String::new(),
                         running: true,
@@ -257,7 +248,7 @@ impl CodeView {
         self.commands
             .iter_mut()
             .rev()
-            .find(|r| r.id.as_deref() == Some(id))
+            .find(|r| r.id == id)
     }
 
     /// Revalida el modelo elegido en el chat de código.
@@ -1195,7 +1186,7 @@ impl CodeView {
             None if headline.is_some() => theme::danger(),
             None => theme::faint(),
         };
-        let stop = record.id.clone().filter(|_| record.running);
+        let stop = record.running.then(|| record.id.clone());
         enter(
             div()
                 .flex_shrink_0()

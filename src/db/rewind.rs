@@ -78,9 +78,8 @@ pub enum Rewind {
 
 impl Db {
     /// Aparta lo posterior a `anchor_id` para volver a responderle, y reescribe
-    /// ese mensaje (y el título) si se indica. Se hace todo o nada. El hilo de
-    /// Codex se olvida porque recuerda lo apartado, y el resumen también si
-    /// cubría ese mensaje.
+    /// ese mensaje (y el título) si se indica. Se hace todo o nada. El resumen
+    /// se olvida también si cubría ese mensaje.
     pub fn begin_rewind(
         &self,
         conversation_id: &str,
@@ -164,7 +163,6 @@ impl Db {
             )
             .map_err(err)?;
         }
-        forget_sessions(&tx, conversation_id)?;
         if summary_covers {
             delete_summary(&tx, conversation_id)?;
         }
@@ -382,21 +380,8 @@ fn restore(conn: &Connection, conversation_id: &str) -> DbResult<Rewind> {
         )
         .map_err(err)?;
     }
-    // Las sesiones abiertas durante el intento recuerdan la respuesta descartada.
-    forget_sessions(conn, conversation_id)?;
     delete_pending(conn, conversation_id)?;
     Ok(Rewind::Restored)
-}
-
-fn forget_sessions(conn: &Connection, conversation_id: &str) -> DbResult<()> {
-    for table in ["codex_threads", "agent_sessions"] {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE conversation_id = ?1"),
-            params![conversation_id],
-        )
-        .map_err(err)?;
-    }
-    Ok(())
 }
 
 fn delete_summary(conn: &Connection, conversation_id: &str) -> DbResult<()> {

@@ -30,7 +30,6 @@ use crate::ui::app_shell::{
     icon_glyph, panel_header, provider_dot, theme, tooltip,
 };
 use crate::ui::code_widgets::{enter, spinner};
-use crate::ui::usage::{AccountUsage, UsageButton};
 
 const OPTIONS_KEY: &str = "images.options";
 const SIDEBAR_KEY: &str = "images.sidebar";
@@ -210,8 +209,6 @@ pub struct ImagesView {
     viewer: Option<Viewer>,
     viewer_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: FocusHandle,
-    /// Uso de la cuenta de ChatGPT.
-    usage: Entity<UsageButton>,
 }
 
 impl EventEmitter<SendImageToChat> for ImagesView {}
@@ -277,7 +274,6 @@ impl ImagesView {
             viewer: None,
             viewer_bounds: Rc::new(Cell::new(None)),
             focus: cx.focus_handle(),
-            usage: cx.new(|cx| UsageButton::new("usage-images", cx)),
         };
         view.refresh(cx);
         view
@@ -634,9 +630,6 @@ impl ImagesView {
                     (n, None) => Status::Ok(format!("{n} imágenes guardadas")),
                 });
                 this.reload_gallery(cx);
-                if kind == ProviderKind::ChatGpt {
-                    AccountUsage::refresh_global(cx);
-                }
                 cx.notify();
             })
             .ok();
@@ -1861,20 +1854,6 @@ impl ImagesView {
                                                         "Estimación con los precios públicos del proveedor",
                                                     ))
                                             }))
-                                            .when(
-                                                self.target.as_ref().is_some_and(|(k, _)| {
-                                                    *k == ProviderKind::ChatGpt
-                                                }),
-                                                |d| {
-                                                    d.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .text_size(px(11.))
-                                                            .text_color(theme::faint())
-                                                            .child("Incluido en tu plan"),
-                                                    )
-                                                },
-                                            ),
                                     )
                                     .when(!has_providers, |d| {
                                         d.child(
@@ -1893,7 +1872,6 @@ impl ImagesView {
                                         )
                                     })
                                     .when(has_providers, |d| d.child(self.selection.clone()))
-                                    .child(self.usage.clone())
                                     .child(generate),
                             ),
                     ),

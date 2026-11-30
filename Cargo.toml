@@ -24,6 +24,10 @@ ignore = "0.4"
 pulldown-cmark = { version = "0.13", default-features = false }
 png = "0.17"
 notify-rust = "4"
+ring = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

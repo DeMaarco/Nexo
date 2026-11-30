@@ -280,19 +280,6 @@ impl ToolExecutor for ChatToolExecutor {
         tool_specs()
     }
 
-    fn codex_settings(&self) -> crate::providers::codex::CodexTurnSettings {
-        crate::providers::codex::CodexTurnSettings {
-            cwd: self.paths.root.clone(),
-            permissions: None,
-            instructions: Some(format!(
-                "Estás respondiendo dentro de Nexo, una aplicación de chat. Responde en el \
-                     idioma del usuario. No modifiques archivos ni ejecutes comandos. No dibujes \
-                     gráficos con texto o ASCII.\
-                     \n\n{RESPONSE_STYLE}"
-            )),
-        }
-    }
-
     fn execute(
         &self,
         call: ToolCall,

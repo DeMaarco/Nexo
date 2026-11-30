@@ -8,7 +8,7 @@
 use futures::StreamExt;
 
 use super::{
-    ChatMessage, ChatRequest, ContentPart, ModelInfo, StreamEvent, TokenUsage, ToolSpec, codex,
+    ChatMessage, ChatRequest, ContentPart, ModelInfo, StreamEvent, TokenUsage, ToolSpec,
     create_provider, message_to_chat,
 };
 use crate::db::Db;
@@ -69,25 +69,17 @@ pub fn estimate_tools(tools: &[ToolSpec]) -> usize {
         .sum()
 }
 
-/// Ventana de contexto del modelo: el dato que publica el proveedor (Anthropic,
-/// Gemini, OpenRouter) o los metadatos de OpenAI que guarda Codex. Sólo si no
-/// hay ninguno se usa el límite documentado de la familia.
+/// Ventana de contexto del modelo: el dato que publica el proveedor. Sólo si no
+/// lo hay se usa el límite documentado de la familia.
 pub fn context_window(provider: ProviderKind, model: &str, info: Option<&ModelInfo>) -> usize {
     if let Some(window) = info.and_then(|i| i.context_window).filter(|w| *w > 0) {
-        return window;
-    }
-    if matches!(provider, ProviderKind::ChatGpt | ProviderKind::OpenAi)
-        && let Some(window) = codex::model_total_window(model)
-    {
         return window;
     }
     let model = model.to_ascii_lowercase();
     match provider {
         ProviderKind::Anthropic => 200_000,
         ProviderKind::Gemini => 1_048_576,
-        ProviderKind::ChatGpt => 400_000,
-        ProviderKind::GoogleAccount => 1_048_576,
-        ProviderKind::OpenAi | ProviderKind::OpenRouter => {
+        ProviderKind::OpenAi | ProviderKind::ChatGpt | ProviderKind::OpenRouter => {
             if model.contains("gpt-4.1") {
                 1_047_576
             } else if model.contains("gpt-5") || model.contains("gpt-6") || model.contains("codex") {
@@ -209,7 +201,7 @@ async fn summarize(
     prompt: String,
 ) -> Result<(String, TokenUsage), String> {
     let (text, usage) =
-        one_shot(provider, api_key, model, None, SUMMARY_INSTRUCTIONS, prompt).await?;
+        one_shot(provider, api_key, model, SUMMARY_INSTRUCTIONS, prompt).await?;
     if text.is_empty() {
         Err("El modelo no devolvió el resumen".into())
     } else {
@@ -223,17 +215,9 @@ pub async fn one_shot(
     provider: ProviderKind,
     api_key: &str,
     model: &str,
-    effort: Option<&str>,
     instructions: &str,
     prompt: String,
 ) -> Result<(String, TokenUsage), String> {
-    if provider == ProviderKind::ChatGpt {
-        return codex::complete_text_with_effort(model, effort, instructions, &prompt).await;
-    }
-    if provider == ProviderKind::GoogleAccount {
-        return super::antigravity::complete_text_with_effort(model, effort, instructions, &prompt)
-            .await;
-    }
     let llm = create_provider(provider, api_key);
     llm.prepare().await;
     let mut stream = llm.chat_stream(ChatRequest {
@@ -282,7 +266,7 @@ pub async fn suggest_title(
         cut(answer, 600)
     );
     let (text, usage) =
-        one_shot(provider, api_key, model, Some("low"), TITLE_INSTRUCTIONS, prompt).await?;
+        one_shot(provider, api_key, model, TITLE_INSTRUCTIONS, prompt).await?;
     let title = clean_title(&text);
     if title.is_empty() {
         Err("El modelo no devolvió un título".into())

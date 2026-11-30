@@ -94,7 +94,6 @@ pub mod theme {
             ProviderKind::Gemini => rgb(0x6fa6ff),
             ProviderKind::OpenRouter => rgb(0xb38bfa),
             ProviderKind::ChatGpt => rgb(0xd5dbe5),
-            ProviderKind::GoogleAccount => rgb(0x8fd0ff),
         }
     }
 
@@ -2332,6 +2331,9 @@ impl AppShell {
                     this.mode = mode;
                     if mode == Mode::Spending {
                         this.spending.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    if mode == Mode::Settings {
+                        this.settings.update(cx, |view, cx| view.refresh(cx));
                     }
                     cx.notify();
                 }))

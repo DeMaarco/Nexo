@@ -121,29 +121,6 @@ CREATE TABLE IF NOT EXISTS rewind_drafts (
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
--- Hilo de Codex de cada conversación, para reanudarlo con su contexto
--- (comandos, archivos leídos…). `synced_message_id` es el último mensaje
--- que el hilo ya conoce.
-CREATE TABLE IF NOT EXISTS codex_threads (
-    conversation_id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL,
-    synced_message_id TEXT,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-);
-
--- Sesión de un agente externo (Antigravity) de cada conversación, como
--- `codex_threads` pero por proveedor.
-CREATE TABLE IF NOT EXISTS agent_sessions (
-    conversation_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    synced_message_id TEXT,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (conversation_id, provider),
-    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-);
-
 CREATE TABLE IF NOT EXISTS generated_images (
     id TEXT PRIMARY KEY,
     prompt TEXT NOT NULL,
@@ -588,97 +565,6 @@ impl Db {
             )
             .map_err(err)?;
         Ok(message)
-    }
-
-    /// Reescribe el contenido de un mensaje (p. ej. el del agente mientras trabaja).
-    pub fn update_message_body(&self, id: &str, body: &MessageBody) -> DbResult<()> {
-        self.lock()
-            .execute(
-                "UPDATE messages SET content = ?2 WHERE id = ?1",
-                params![id, body.to_json()],
-            )
-            .map_err(err)?;
-        Ok(())
-    }
-
-    pub fn delete_message(&self, id: &str) -> DbResult<()> {
-        self.lock()
-            .execute("DELETE FROM messages WHERE id = ?1", params![id])
-            .map_err(err)?;
-        Ok(())
-    }
-
-    // ---------------------------------------------------------------- codex_threads
-
-    /// Hilo de Codex de una conversación y el último mensaje que conoce.
-    pub fn codex_thread(&self, conversation_id: &str) -> Option<(String, Option<String>)> {
-        self.lock()
-            .query_row(
-                "SELECT thread_id, synced_message_id FROM codex_threads WHERE conversation_id = ?1",
-                params![conversation_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok()
-    }
-
-    pub fn set_codex_thread(
-        &self,
-        conversation_id: &str,
-        thread_id: &str,
-        synced_message_id: Option<&str>,
-    ) -> DbResult<()> {
-        self.lock()
-            .execute(
-                "INSERT INTO codex_threads (conversation_id, thread_id, synced_message_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(conversation_id) DO UPDATE SET
-                    thread_id = excluded.thread_id,
-                    synced_message_id = excluded.synced_message_id,
-                    updated_at = excluded.updated_at",
-                params![conversation_id, thread_id, synced_message_id, now()],
-            )
-            .map_err(err)?;
-        Ok(())
-    }
-
-    // ---------------------------------------------------------------- agent_sessions
-
-    /// Sesión del agente de `provider` en una conversación y el último mensaje que conoce.
-    pub fn agent_session(
-        &self,
-        conversation_id: &str,
-        provider: ProviderKind,
-    ) -> Option<(String, Option<String>)> {
-        self.lock()
-            .query_row(
-                "SELECT session_id, synced_message_id FROM agent_sessions
-                 WHERE conversation_id = ?1 AND provider = ?2",
-                params![conversation_id, provider.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok()
-    }
-
-    pub fn set_agent_session(
-        &self,
-        conversation_id: &str,
-        provider: ProviderKind,
-        session_id: &str,
-        synced_message_id: Option<&str>,
-    ) -> DbResult<()> {
-        self.lock()
-            .execute(
-                "INSERT INTO agent_sessions
-                    (conversation_id, provider, session_id, synced_message_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(conversation_id, provider) DO UPDATE SET
-                    session_id = excluded.session_id,
-                    synced_message_id = excluded.synced_message_id,
-                    updated_at = excluded.updated_at",
-                params![conversation_id, provider.as_str(), session_id, synced_message_id, now()],
-            )
-            .map_err(err)?;
-        Ok(())
     }
 
     pub fn messages(&self, conversation_id: &str) -> DbResult<Vec<Message>> {

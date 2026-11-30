@@ -16,7 +16,7 @@
 
 ---
 
-**Nexo** reúne en una sola app de escritorio tus modelos de IA. Puedes usar tus claves API de **OpenAI**, **Anthropic**, **Google Gemini** y **OpenRouter**, o entrar con tu cuenta de **ChatGPT** o de **Google**. Es una aplicación nativa escrita en Rust, y las conversaciones se guardan en tu equipo.
+**Nexo** reúne en una sola app de escritorio tus modelos de IA. Puedes usar tus claves API de **OpenAI**, **Anthropic**, **Google Gemini** y **OpenRouter**, o entrar con tu cuenta de **ChatGPT**, sin instalar nada más. Es una aplicación nativa escrita en Rust, y las conversaciones se guardan en tu equipo.
 
 <div align="center">
   <img src="docs/img/chat.png" alt="Modo Chat de Nexo" width="92%">
@@ -46,8 +46,6 @@ Abre una carpeta y trabaja con un agente sobre tu proyecto.
 - Cita archivos con `@ruta/al/archivo`.
 - Sigue las instrucciones del proyecto: usa el primero que encuentre entre `AGENTS.md`, `NEXO.md`, `CLAUDE.md` y `.github/copilot-instructions.md`.
 
-> Las herramientas del agente dependen del proveedor. Con la cuenta de ChatGPT o de Google, trabajan las de Codex o Antigravity.
-
 <div align="center">
   <img src="docs/img/codigo.png" alt="Modo Código de Nexo" width="92%">
 </div>
@@ -59,13 +57,15 @@ Abre una carpeta y trabaja con un agente sobre tu proyecto.
 - Imágenes de referencia, cambios sobre una **zona pintada** y ampliación, según lo que admita cada modelo.
 - **Mejorar prompt** con IA.
 
+Generar imágenes requiere un proveedor con clave API: el plan de ChatGPT no lo permite.
+
 <div align="center">
   <img src="docs/img/imagenes.png" alt="Modo Imágenes de Nexo" width="92%">
 </div>
 
 ### 📊 Gasto
 
-Tokens de cada respuesta y coste estimado, por día, modelo y modo. Los precios salen del catálogo de OpenRouter y puedes fijar los tuyos. El coste es **orientativo** y no incluye el de las imágenes. Lo que consumes con una cuenta aparece como incluido en tu plan.
+Tokens de cada respuesta y coste estimado, por día, modelo y modo. Los precios salen del catálogo de OpenRouter y puedes fijar los tuyos. El coste es **orientativo** y no incluye el de las imágenes. Lo que consumes con tu cuenta de ChatGPT aparece como incluido en tu plan.
 
 <div align="center">
   <img src="docs/img/gasto.png" alt="Panel de gasto de Nexo" width="92%">
@@ -89,10 +89,16 @@ Abre **Ajustes** (el engranaje) y conecta al menos un proveedor.
 | Proveedor | Qué necesitas |
 |---|---|
 | OpenAI, Anthropic, Google Gemini, OpenRouter | Una clave API del proveedor. Se factura aparte, por uso |
-| Cuenta de **ChatGPT** | El [Codex oficial de OpenAI](https://github.com/openai/codex) instalado, con `codex.exe` en el `PATH` |
-| Cuenta de **Google** | **Antigravity CLI** (`agy`) de Google instalado |
+| Cuenta de **ChatGPT** | Pulsar **Continuar con ChatGPT** e iniciar sesión en el navegador |
 
-Con las cuentas de ChatGPT y Google, el inicio de sesión lo gestionan las herramientas oficiales. **Nexo no guarda esas credenciales.** Qué modelos y cuánto uso tienes depende de tu plan.
+La cuenta de ChatGPT usa [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source), la vía de OpenAI para apps de código abierto que se ejecutan en tu equipo:
+
+- El inicio de sesión ocurre en la página de OpenAI; Nexo **nunca ve tu contraseña**.
+- Las respuestas cuentan contra el uso de tu plan. Los modelos y los límites dependen de él; puedes revisarlos en [los ajustes de uso de ChatGPT](https://chatgpt.com/settings/usage).
+- Sirve para Chat y Código, no para generar imágenes.
+- Nexo guarda la sesión en tu equipo, cifrada por Windows. El botón de cerrar sesión la borra y pide a OpenAI que la revoque.
+
+Si conectaste ChatGPT con una versión anterior de Nexo (a través de Codex), tienes que conectarla de nuevo. La cuenta de Google mediante Antigravity ya no está disponible: para usar Gemini, pon una clave API.
 
 Para el panel de cambios del Modo Código necesitas además [Git](https://git-scm.com/).
 
@@ -107,7 +113,7 @@ Tú eliges cuánta libertad tiene el agente:
 | **Supervisado** | Edita dentro del proyecto. Los comandos y la red piden permiso, salvo consultas sencillas |
 | **Libre** | No pregunta nada. Úsalo solo en proyectos de confianza |
 
-Las «consultas sencillas» son una lista corta: listados sin argumentos, versiones de `node` y `python`, y algunas consultas de `git` en repositorios corrientes. La tabla describe el agente propio de Nexo. Con las cuentas de ChatGPT y Google, parte de las decisiones las toman Codex y Antigravity.
+Las «consultas sencillas» son una lista corta: listados sin argumentos, versiones de `node` y `python`, y algunas consultas de `git` en repositorios corrientes.
 
 > [!WARNING]
 > Nexo está en desarrollo y estas protecciones **no son un entorno aislado**. Lee cada comando antes de aprobarlo, trabaja con git para poder deshacer cambios y no abras con el agente proyectos en los que no confíes.
@@ -118,6 +124,7 @@ Las «consultas sencillas» son una lista corta: listados sin argumentos, versio
 |---|---|
 | Imágenes, artefactos y adjuntos | `Documentos\Nexo\` |
 | Conversaciones, ajustes y claves API | `%LOCALAPPDATA%\Nexo\Nexo\data\app_data.db` |
+| Sesión de ChatGPT, cifrada | `%LOCALAPPDATA%\Nexo\Nexo\data\chatgpt.session` |
 
 > [!IMPORTANT]
 > Las claves API se guardan **sin cifrar** en esa base de datos. No la compartas ni la subas a ningún sitio.
@@ -150,7 +157,7 @@ cargo test
 
 ```text
 src/
-├── providers/   Proveedores: claves API, Codex y Antigravity
+├── providers/   Proveedores: claves API y cuenta de ChatGPT
 ├── tools/       Herramientas del agente y política de comandos
 ├── workspace/   Archivos, git, adjuntos y puntos de restauración
 ├── db/          SQLite: conversaciones, ajustes y búsqueda

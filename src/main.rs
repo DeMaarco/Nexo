@@ -90,7 +90,7 @@ pub struct TokioRuntime(Option<Arc<tokio::runtime::Runtime>>);
 impl gpui::Global for TokioRuntime {}
 
 impl Drop for TokioRuntime {
-    /// Al salir no se espera a las lecturas bloqueantes (p. ej. la tubería de Codex).
+    /// Al salir no se espera a las lecturas bloqueantes (p. ej. la salida de un comando).
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take().and_then(|rt| Arc::try_unwrap(rt).ok()) {
             runtime.shutdown_background();
@@ -131,8 +131,8 @@ fn main() {
             ui::selection::init(cx);
             let catalog = cx.new(|_| ModelCatalog::default());
             cx.set_global(CatalogHandle(catalog));
-            let usage = cx.new(|_| ui::usage::AccountUsage::new());
-            cx.set_global(ui::usage::UsageHandle(usage));
+            // La cuenta de ChatGPT sólo se ofrece si hay una sesión que sirva.
+            ui::settings_view::sync_chatgpt_row(cx);
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             cx.open_window(
@@ -151,7 +151,6 @@ fn main() {
                 |window, cx| cx.new(|cx| AppShell::new(window, cx)),
             )
             .expect("abrir ventana principal");
-            ui::usage::AccountUsage::refresh_global(cx);
 
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {

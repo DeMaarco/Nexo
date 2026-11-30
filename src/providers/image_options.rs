@@ -321,21 +321,6 @@ fn openrouter_options(supported: Option<&[String]>) -> Vec<ImageOption> {
     options
 }
 
-fn codex_options() -> Vec<ImageOption> {
-    vec![
-        ImageOption::new(
-            "orientation",
-            "Orientación",
-            &[
-                ("square", "Cuadrada"),
-                ("landscape", "Horizontal"),
-                ("portrait", "Vertical"),
-            ],
-        )
-        .hint("Se indica en las instrucciones"),
-    ]
-}
-
 /// Opciones para un modelo: primero las propias del modelo, luego las generales.
 pub fn image_option_groups(provider: Option<ProviderKind>, model: &str) -> Vec<OptionGroup> {
     let model_options = match provider {
@@ -345,8 +330,7 @@ pub fn image_option_groups(provider: Option<ProviderKind>, model: &str) -> Vec<O
             let supported = super::openrouter::image_parameters(model);
             openrouter_options(supported.as_deref())
         }
-        Some(ProviderKind::ChatGpt) => codex_options(),
-        Some(ProviderKind::Anthropic | ProviderKind::GoogleAccount) | None => Vec::new(),
+        Some(ProviderKind::Anthropic | ProviderKind::ChatGpt) | None => Vec::new(),
     };
     let mut groups = Vec::new();
     if !model_options.is_empty() {
@@ -399,15 +383,7 @@ pub fn image_features(provider: Option<ProviderKind>, model: &str) -> ImageFeatu
             mask: false,
             seed: false,
         },
-        Some(ProviderKind::ChatGpt) => ImageFeatures {
-            references: true,
-            max_references: 4,
-            mask: false,
-            seed: false,
-        },
-        Some(ProviderKind::Anthropic | ProviderKind::GoogleAccount) | None => {
-            ImageFeatures::default()
-        }
+        Some(ProviderKind::Anthropic | ProviderKind::ChatGpt) | None => ImageFeatures::default(),
     }
 }
 
@@ -545,10 +521,7 @@ pub fn estimated_cost(
                 None
             }
         }
-        ProviderKind::OpenRouter
-        | ProviderKind::ChatGpt
-        | ProviderKind::Anthropic
-        | ProviderKind::GoogleAccount => None,
+        ProviderKind::OpenRouter | ProviderKind::ChatGpt | ProviderKind::Anthropic => None,
     }
 }
 
@@ -582,21 +555,6 @@ pub async fn enhance_prompt(
     use super::{ChatMessage, ChatRequest, ContentPart, StreamEvent, TokenUsage};
     use crate::db::models::Role;
 
-    if provider == ProviderKind::ChatGpt {
-        let (text, usage) =
-            super::codex::complete_text(model, ENHANCE_INSTRUCTIONS, prompt).await?;
-        return Ok((clean_enhanced(&text), usage));
-    }
-    if provider == ProviderKind::GoogleAccount {
-        let (text, usage) = super::antigravity::complete_text_with_effort(
-            model,
-            Some("low"),
-            ENHANCE_INSTRUCTIONS,
-            prompt,
-        )
-        .await?;
-        return Ok((clean_enhanced(&text), usage));
-    }
     let llm = super::create_provider(provider, api_key);
     llm.prepare().await;
     let mut stream = llm.chat_stream(ChatRequest {
