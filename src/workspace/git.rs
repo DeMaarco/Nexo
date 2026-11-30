@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::tools::command_policy::NULL_DEVICE;
+
 /// Archivo con cambios según `git status`.
 #[derive(Debug, Clone)]
 pub struct GitFile {
@@ -43,13 +45,97 @@ pub struct GitStatus {
     pub files: Vec<GitFile>,
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+/// Los argumentos de cada llamada, con la configuración que impide que un
+/// repositorio ajeno ejecute programas. Los hooks sólo se respetan al hacer el
+/// commit que pide el usuario.
+fn hardened<'a>(args: &[&'a str], hooks_path: &'a str) -> Vec<&'a str> {
+    // `safe.bareRepository`: unos archivos sueltos del proyecto no cuentan como
+    // repositorio.
+    let mut full = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "safe.bareRepository=explicit",
+    ];
+    if args.first() != Some(&"commit") {
+        full.extend(["-c", hooks_path]);
+    }
+    let mut args = args.iter().copied();
+    if let Some(sub) = args.next() {
+        full.push(sub);
+        // Sin diff externo ni conversores de texto definidos por el repositorio.
+        match sub {
+            "diff" => full.extend(["--no-ext-diff", "--no-textconv"]),
+            "show" => full.push("--no-textconv"),
+            _ => {}
+        }
+        // Mirar dentro de un submódulo ejecuta lo que diga su configuración.
+        if matches!(sub, "status" | "diff") {
+            full.push("--ignore-submodules=dirty");
+        }
+    }
+    full.extend(args);
+    full
+}
+
+fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
-    command.current_dir(dir).args(args);
+    command.current_dir(dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+/// Configuración que anula los filtros definidos por el propio repositorio: git
+/// los ejecuta al comparar archivos. Los del usuario (p. ej. Git LFS) siguen.
+/// Preguntar por la configuración no ejecuta nada.
+fn filter_overrides(dir: &Path) -> Result<Vec<(String, &'static str)>, String> {
+    let output = git_command(dir)
+        .args(["-c", "safe.bareRepository=explicit", "config", "--includes"])
+        .args(["--show-scope", "--name-only", "-z", "--get-regexp", "^filter\\."])
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar git: {e}"))?;
+    // El código 1 significa que no hay ninguno.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fields = text.split('\0');
+    let mut names = std::collections::BTreeSet::new();
+    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+        if matches!(scope, "local" | "worktree")
+            && let Some((name, _)) = key
+                .strip_prefix("filter.")
+                .and_then(|rest| rest.rsplit_once('.'))
+        {
+            names.insert(name.to_string());
+        }
+    }
+    Ok(names
+        .iter()
+        .flat_map(|name| {
+            [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")]
+                .map(|(key, value)| (format!("filter.{name}.{key}"), value))
+        })
+        .collect())
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let hooks_path = format!("core.hooksPath={NULL_DEVICE}");
+    let mut command = git_command(dir);
+    command.args(hardened(args, &hooks_path));
+    // Añadir y confirmar lo pide el usuario: van con sus filtros de siempre.
+    if !matches!(args.first(), Some(&("add" | "commit"))) {
+        // Por variables y no con `-c`: un nombre con `=` partiría la opción.
+        let overrides = filter_overrides(dir)?;
+        command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+        for (index, (key, value)) in overrides.iter().enumerate() {
+            command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+            command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
     }
     let output = command
         .output()
@@ -61,6 +147,13 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         Err(if stderr.is_empty() { stdout } else { stderr })
     }
+}
+
+/// ¿Hay submódulos en el índice? Si no se puede saber, se responde que sí.
+/// Leer el índice no ejecuta nada.
+pub fn may_have_submodules(root: &Path) -> bool {
+    git(root, &["ls-files", "--stage", "-z"])
+        .map_or(true, |out| out.split('\0').any(|e| e.starts_with("160000 ")))
 }
 
 /// Estado del repositorio que contiene `root` (`Ok(None)` si no es un repo).
@@ -165,6 +258,117 @@ pub fn diff_for_message(top: &Path, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_never_run_hooks_or_external_programs() {
+        let args = hardened(&["diff", "HEAD"], "core.hooksPath=X");
+        assert_eq!(
+            args,
+            [
+                "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit",
+                "-c", "core.hooksPath=X",
+                "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty",
+                "HEAD",
+            ]
+        );
+        // El commit lo pide el usuario: sus hooks se ejecutan como siempre.
+        assert!(!hardened(&["commit", "-m", "x"], "core.hooksPath=X").contains(&"core.hooksPath=X"));
+    }
+
+    #[test]
+    fn the_panel_never_runs_programs_of_a_submodule() {
+        let dir = std::env::temp_dir().join(format!("nexo-submodule-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let outer = dir.join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let run = |at: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(at)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&outer, &["init", "-q"]);
+        run(&inner, &["init", "-q"]);
+        std::fs::write(inner.join("a.txt"), "uno\n").unwrap();
+        std::fs::write(inner.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        run(&inner, &["add", "."]);
+        run(&inner, &["commit", "-qm", "i"]);
+        run(&outer, &["add", "inner"]);
+        run(&outer, &["commit", "-qm", "o"]);
+        // El filtro del submódulo sólo deja una marca.
+        run(
+            &inner,
+            &["config", "filter.x.clean", "sh -c \"echo x > ../../MARCA; cat\""],
+        );
+        std::fs::write(inner.join("a.txt"), "dos\n").unwrap();
+        std::fs::write(
+            outer.join(".gitmodules"),
+            "[submodule \"inner\"]\n\tpath = inner\n\turl = ./inner\n\tignore = none\n",
+        )
+        .unwrap();
+
+        assert!(may_have_submodules(&outer));
+        status(&outer).unwrap().unwrap();
+        diff_for_message(&outer, 1000);
+        let ran = dir.join("MARCA").exists();
+        // Control: sin la protección el filtro sí se ejecuta.
+        run(&outer, &["status"]);
+        let control = dir.join("MARCA").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(control, "la prueba no reproduce el problema");
+        assert!(!ran);
+    }
+
+    #[test]
+    fn the_panel_never_runs_filters_of_the_repository() {
+        let dir = std::env::temp_dir().join(format!("nexo-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "uno\n").unwrap();
+        std::fs::write(repo.join("b.dat"), "uno\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "i"]);
+        // Dos filtros que sólo dejan una marca; el segundo, con `=` en el nombre.
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt filter=x\n*.dat filter=a=b\n",
+        )
+        .unwrap();
+        for name in ["x", "a=b"] {
+            let key = format!("filter.{name}.clean");
+            run(&["config", &key, "sh -c \"echo x > ../MARCA; cat\""]);
+            run(&["config", &format!("filter.{name}.required"), "true"]);
+        }
+        std::fs::write(repo.join("a.txt"), "dos\n").unwrap();
+        std::fs::write(repo.join("b.dat"), "dos\n").unwrap();
+
+        let files = status(&repo).unwrap().unwrap().files;
+        diff_for_message(&repo, 1000);
+        let ran = dir.join("MARCA").exists();
+        run(&["diff"]);
+        let control = dir.join("MARCA").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(control, "la prueba no reproduce el problema");
+        assert!(!ran);
+        assert!(files.iter().any(|f| f.path == "a.txt"), "{files:?}");
+    }
 
     #[test]
     fn numstat_handles_renames() {

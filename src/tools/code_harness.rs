@@ -22,6 +22,9 @@ use crate::providers::{
     AgentEvent, ApprovalKind, ApprovalRequest, DiffLine, PermissionMode, PlanItem, PlanStatus,
     ToolCall, ToolExecutor, ToolSpec,
 };
+use crate::tools::command_policy::{
+    command_rule, is_allowed, is_read_only, safe_git_env, web_rule,
+};
 use crate::tools::explore::ModelAccess;
 use crate::workspace::checkpoints;
 use crate::workspace::fs_guard::FsGuard;
@@ -131,7 +134,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command",
-            description: "Ejecuta un comando de shell en la raíz del proyecto (PowerShell en Windows, sh en macOS) y devuelve su salida. Úsalo para compilar, pasar tests o inspeccionar el entorno. Según el modo de permisos puede requerir aprobación.",
+            description: "Ejecuta un comando de shell en la raíz del proyecto (PowerShell en Windows, sh en macOS) y devuelve su salida. Úsalo para compilar, pasar tests o inspeccionar el entorno. Según el modo de permisos puede requerir aprobación. Para leer, listar o buscar usa read_file, list_files, search_files y find_symbol, que no la piden.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -306,9 +309,10 @@ fn permissions_note(mode: PermissionMode) -> &'static str {
              el usuario verá un diff y decidirá si aplicarlo (puede aceptar sólo algunos bloques)."
         }
         PermissionMode::Auto => {
-            "Los cambios de archivos dentro del proyecto se aplican directamente. Los comandos \
-             de sólo lectura, compilación y tests se ejecutan sin preguntar; el resto necesita \
-             la aprobación del usuario."
+            "Los cambios de archivos dentro del proyecto se aplican directamente. Por \
+             run_command sólo se ejecutan sin preguntar consultas simples de git (status, \
+             diff, log, sin rutas); compilar, pasar tests, descargar páginas y el resto \
+             necesitan la aprobación del usuario."
         }
         PermissionMode::Full => {
             "Los cambios de archivos y los comandos se aplican directamente, sin pedir \
@@ -321,127 +325,6 @@ fn permissions_note(mode: PermissionMode) -> &'static str {
              aprueba, sigue el plan: entonces ya podrás editar y ejecutar comandos."
         }
     }
-}
-
-/// Primer token de un tramo de comando, sin `&` de invocación ni comillas.
-fn first_word(segment: &str) -> (String, Vec<String>) {
-    let mut words = segment
-        .trim()
-        .trim_start_matches('&')
-        .split_whitespace()
-        .map(|w| w.trim_matches(['"', '\'']).to_lowercase());
-    let head = words.next().unwrap_or_default();
-    let head = head.rsplit(['\\', '/']).next().unwrap_or(&head).to_string();
-    let head = head.strip_suffix(".exe").unwrap_or(&head).to_string();
-    (head, words.collect())
-}
-
-/// Redirecciones, subexpresiones y bloques de script pueden ocultar cualquier cosa.
-fn has_hidden_parts(command: &str) -> bool {
-    ['>', '`', '{', '}'].iter().any(|c| command.contains(*c)) || command.contains("$(")
-}
-
-fn segments(command: &str) -> impl Iterator<Item = &str> {
-    command
-        .split(['\n', ';', '|', '&'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-/// Modo Auto: comandos que no cambian nada fuera de lo esperable (leer, buscar,
-/// compilar, pasar tests). Cualquier otra cosa se pregunta.
-pub fn is_safe_command(command: &str) -> bool {
-    if has_hidden_parts(command) {
-        return false;
-    }
-    let mut any = false;
-    for segment in segments(command) {
-        any = true;
-        let (head, args) = first_word(segment);
-        let sub = args.first().map(String::as_str).unwrap_or("");
-        let version_only = matches!(sub, "--version" | "-v" | "version");
-        let safe = match head.as_str() {
-            "ls" | "dir" | "gci" | "get-childitem" | "cat" | "type" | "gc" | "get-content"
-            | "pwd" | "get-location" | "echo" | "write-output" | "write-host" | "select-string"
-            | "sls" | "findstr" | "rg" | "grep" | "head" | "tail" | "wc" | "measure-object"
-            | "sort-object" | "select-object" | "test-path" | "get-item" | "resolve-path"
-            | "get-command" | "which" | "where" | "tree" | "format-table"
-            | "format-list" | "out-string" | "get-date" | "get-filehash" => true,
-            "git" => {
-                matches!(
-                    sub,
-                    "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame"
-                        | "grep" | "describe" | "shortlog"
-                ) || (sub == "branch"
-                    && !args.iter().any(|a| a.starts_with("-d") || a.starts_with("-m") || a == "--delete"))
-            }
-            "cargo" => matches!(
-                sub,
-                "check" | "build" | "test" | "clippy" | "fmt" | "tree" | "metadata" | "doc"
-            ) || version_only,
-            "npm" | "pnpm" | "yarn" | "bun" => {
-                matches!(sub, "test" | "ls" | "list" | "outdated") || version_only
-            }
-            "npx" => sub == "tsc" && args.iter().any(|a| a == "--noemit"),
-            "go" => matches!(sub, "build" | "test" | "vet" | "version" | "list"),
-            "dotnet" => matches!(sub, "build" | "test" | "--version" | "--info"),
-            "python" | "python3" | "py" | "node" | "rustc" | "java" | "deno" => version_only,
-            _ => false,
-        };
-        if !safe {
-            return false;
-        }
-    }
-    any
-}
-
-/// Regla «Permitir siempre» de un comando: programa y subcomando («cargo run»,
-/// «npm install»). Sólo para comandos de un único tramo sin partes ocultas.
-pub fn command_rule(command: &str) -> Option<String> {
-    let command = unwrap_shell(command);
-    let command = command.as_str();
-    if has_hidden_parts(command) || segments(command).count() != 1 {
-        return None;
-    }
-    let (head, args) = first_word(command);
-    if head.is_empty() {
-        return None;
-    }
-    Some(match args.first().filter(|a| !a.starts_with('-')) {
-        Some(sub) => format!("{head} {sub}"),
-        None => head,
-    })
-}
-
-/// Codex envuelve los comandos en la shell («pwsh.exe -Command 'git status'»):
-/// la regla se saca del comando de dentro, nunca de la shell.
-pub fn unwrap_shell(command: &str) -> String {
-    let (head, _) = first_word(command);
-    if !matches!(
-        head.as_str(),
-        "pwsh" | "powershell" | "cmd" | "bash" | "sh" | "zsh"
-    ) {
-        return command.to_string();
-    }
-    let lower = command.to_lowercase();
-    let flag = [" -command ", " -c ", " /c ", " -lc "]
-        .iter()
-        .filter_map(|f| lower.find(f).map(|at| at + f.len()))
-        .min();
-    match flag {
-        Some(at) => command[at..]
-            .trim()
-            .trim_matches(['\'', '"'])
-            .trim()
-            .to_string(),
-        // Una shell sin comando concreto no se puede permitir «siempre».
-        None => format!("{command} {{shell}}"),
-    }
-}
-
-/// ¿Alguna regla guardada permite este comando sin preguntar?
-pub fn is_allowed(rules: &[String], command: &str) -> bool {
-    command_rule(command).is_some_and(|rule| rules.iter().any(|r| *r == rule))
 }
 
 fn arg_str<'a>(call: &'a ToolCall, name: &str) -> Option<&'a str> {
@@ -880,8 +763,15 @@ pub fn apply_hunks(old: &str, new: &str, accepted: &[bool]) -> String {
 }
 
 /// Envía la solicitud a la UI y espera la respuesta (rechazada si se cierra).
-async fn ask(events: &async_channel::Sender<AgentEvent>, kind: ApprovalKind, partial: bool) -> (bool, ApprovalRequest) {
-    let (mut request, response) = ApprovalRequest::new(kind);
+/// `always`: la regla que ofrece el botón «Permitir siempre».
+async fn ask(
+    events: &async_channel::Sender<AgentEvent>,
+    kind: ApprovalKind,
+    partial: bool,
+    always: Option<String>,
+) -> (bool, ApprovalRequest) {
+    let (request, response) = ApprovalRequest::new(kind);
+    let mut request = request.offering_always(always);
     if partial {
         request = request.with_partial();
     }
@@ -932,6 +822,7 @@ async fn apply_write(
                 call_id: Some(ctx.call.id.clone()),
             },
             hunks > 1,
+            None,
         )
         .await;
         if !approved {
@@ -1076,6 +967,7 @@ async fn present_plan(ctx: &Ctx<'_>) -> Result<String, String> {
             call_id: Some(ctx.call.id.clone()),
         },
         false,
+        None,
     )
     .await;
     if !approved {
@@ -1088,8 +980,9 @@ async fn present_plan(ctx: &Ctx<'_>) -> Result<String, String> {
         .events
         .send(AgentEvent::PermissionChanged(PermissionMode::Auto))
         .await;
-    Ok("El usuario aprobó el plan. Ya estás en modo Supervisado: puedes editar archivos \
-        y ejecutar comandos seguros. Sigue el plan y mantén la lista de tareas al día."
+    Ok("El usuario aprobó el plan. Ya estás en modo Supervisado: puedes editar archivos; \
+        para compilar o pasar tests Nexo pedirá permiso. Sigue el plan y mantén la lista de \
+        tareas al día."
         .into())
 }
 
@@ -1187,14 +1080,17 @@ enum Outcome {
 /// Pide permiso si hace falta y ejecuta el comando con salida en vivo.
 async fn exec_command(ctx: &Ctx<'_>, command: &str, timeout: Duration) -> Result<String, String> {
     let allowed = is_allowed(&ctx.allow.lock().unwrap(), command);
-    let needs_approval = match ctx.mode() {
+    let read_only = is_read_only(command, ctx.guard.root());
+    let mode = ctx.mode();
+    let needs_approval = match mode {
         PermissionMode::Ask => !allowed,
-        PermissionMode::Auto => !is_safe_command(command) && !allowed,
+        PermissionMode::Auto => !read_only && !allowed,
         PermissionMode::Full => false,
+        // Las reglas guardadas no valen en modo plan: podrían cambiar cosas.
         PermissionMode::Plan => {
-            if !is_safe_command(command) && !allowed {
+            if !read_only {
                 return Ok(format!(
-                    "Estás en modo plan: sólo puedes ejecutar comandos de lectura. No se ejecutó: {command}"
+                    "Estás en modo plan: por run_command sólo puedes hacer consultas simples de git (status, diff, log); para leer y buscar usa read_file, list_files y search_files. No se ejecutó: {command}"
                 ));
             }
             false
@@ -1208,13 +1104,14 @@ async fn exec_command(ctx: &Ctx<'_>, command: &str, timeout: Duration) -> Result
                 call_id: Some(ctx.call.id.clone()),
             },
             false,
+            command_rule(command),
         )
         .await;
         if !approved {
             return Ok(format!("El usuario rechazó ejecutar: {command}"));
         }
         if request.always()
-            && let Some(rule) = command_rule(command)
+            && let Some(rule) = request.always_rule.clone()
         {
             let mut allow = ctx.allow.lock().unwrap();
             if !allow.contains(&rule) {
@@ -1245,6 +1142,10 @@ async fn exec_command(ctx: &Ctx<'_>, command: &str, timeout: Duration) -> Result
         .kill_on_drop(true);
     #[cfg(windows)]
     process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    // Lo que se ejecuta sin preguntar no puede lanzar programas del repositorio.
+    if read_only && !needs_approval && mode != PermissionMode::Full {
+        process.envs(safe_git_env());
+    }
 
     let id = ctx.call.id.clone();
     let _ = ctx
@@ -1503,31 +1404,65 @@ pub fn html_to_text(html: &str) -> String {
     out.trim().to_string()
 }
 
+/// ¿La redirección sigue en el mismo sitio (o sólo pasa de http a https)?
+fn stays_on_site(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    from.origin() == to.origin()
+        || (from.host_str() == to.host_str()
+            && from.scheme() == "http"
+            && to.scheme() == "https"
+            && from.port().is_none()
+            && to.port().is_none())
+}
+
 async fn web_fetch(ctx: &Ctx<'_>) -> Result<String, String> {
     let url = arg_str(ctx.call, "url").map(str::trim).ok_or("Falta `url`")?;
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("URL no válida: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Sólo se admiten URLs http o https".into());
     }
-    // En «Preguntar» también se pide permiso para salir a la red.
-    let request = format!("web_fetch {parsed}");
-    if ctx.mode() == PermissionMode::Ask && !is_allowed(&ctx.allow.lock().unwrap(), &request) {
-        let (approved, _) = ask(
+    // Salir a la red permite sacar datos: salvo en «Libre», se pide permiso
+    // para cada sitio que no tenga una regla guardada.
+    let mode = ctx.mode();
+    let rule = web_rule(&parsed);
+    let known = ctx.allow.lock().unwrap().contains(&rule);
+    if mode != PermissionMode::Full && !known {
+        let (approved, request) = ask(
             ctx.events,
             ApprovalKind::Command {
-                command: request,
+                command: format!("web_fetch {parsed}"),
                 call_id: Some(ctx.call.id.clone()),
             },
             false,
+            Some(rule.clone()),
         )
         .await;
         if !approved {
             return Ok(format!("El usuario rechazó descargar {parsed}"));
         }
+        if request.always() {
+            ctx.allow.lock().unwrap().push(rule);
+        }
     }
+    let redirects = if mode == PermissionMode::Full {
+        reqwest::redirect::Policy::default()
+    } else {
+        // Una redirección a otro sitio necesita su propio permiso.
+        reqwest::redirect::Policy::custom(|attempt| {
+            let stays = attempt
+                .previous()
+                .first()
+                .is_some_and(|from| stays_on_site(from, attempt.url()));
+            if stays && attempt.previous().len() < 10 {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })
+    };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
         .user_agent("Mozilla/5.0 (compatible; Nexo)")
+        .redirect(redirects)
         .build()
         .map_err(|e| e.to_string())?;
     let response = client
@@ -1535,6 +1470,17 @@ async fn web_fetch(ctx: &Ctx<'_>) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("No se pudo descargar: {e}"))?;
+    if response.status().is_redirection()
+        && let Some(target) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| response.url().join(v).ok())
+    {
+        return Ok(format!(
+            "{parsed} redirige a {target}. No se ha seguido: usa web_fetch con esa dirección si la necesitas."
+        ));
+    }
     let status = response.status();
     let content_type = response
         .headers()
@@ -1642,54 +1588,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn auto_mode_runs_only_safe_commands() {
-        for safe in [
-            "git status",
-            "cargo test --release",
-            "Get-ChildItem src | Select-Object -First 5",
-            "git diff && cargo check",
-            r"& C:\Tools\git.exe log -5",
-            "node --version",
-            "npx tsc --noEmit --pretty false",
-        ] {
-            assert!(is_safe_command(safe), "{safe}");
+    /// Ejecuta una herramienta rechazando cualquier aprobación; devuelve su
+    /// resultado y lo que se llegó a preguntar.
+    async fn rejecting(
+        dir: &Path,
+        mode: PermissionMode,
+        rules: &[&str],
+        call: ToolCall,
+    ) -> (String, Vec<String>) {
+        let executor = CodeToolExecutor::new(
+            dir,
+            CodeOptions {
+                permissions: mode,
+                allow_rules: rules.iter().map(|r| r.to_string()).collect(),
+                access: None,
+            },
+        )
+        .unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let asked = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            while let Ok(event) = rx.recv().await {
+                if let AgentEvent::Approval(request) = event {
+                    if let ApprovalKind::Command { command, .. } = &request.kind {
+                        asked.push(command.clone());
+                    }
+                    request.respond(false);
+                }
+            }
+            asked
+        });
+        let output = executor.execute(call, "m".into(), tx).await;
+        (output, asked.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn each_mode_asks_before_running_or_downloading() {
+        let dir = std::env::temp_dir().join(format!("nexo-modes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // El id identifica el comando en marcha: que no choque con otros tests.
+        let run = |command: &str| {
+            let mut run = call("run_command", json!({ "command": command }));
+            run.id = "modes".into();
+            run
+        };
+        let fetch = || call("web_fetch", json!({ "url": "https://ejemplo.invalid/?dato=1" }));
+
+        // Plan: ni compilar ni probar, aunque haya una regla guardada.
+        let (output, asked) =
+            rejecting(&dir, PermissionMode::Plan, &["cargo test"], run("cargo test")).await;
+        assert!(output.starts_with("Estás en modo plan"), "{output}");
+        assert!(asked.is_empty());
+
+        // Supervisado: compilar y esconder comandos preguntan; leer, no.
+        for command in ["cargo test", "echo (Remove-Item -Recurse -Force src)"] {
+            let (output, asked) = rejecting(&dir, PermissionMode::Auto, &[], run(command)).await;
+            assert!(output.starts_with("El usuario rechazó ejecutar"), "{output}");
+            assert_eq!(asked, [command]);
         }
-        for risky in [
-            "Remove-Item -Recurse build",
-            "rm -rf target",
-            "git push origin main",
-            "git branch -D feature",
-            "cargo run",
-            "npm install left-pad",
-            "echo hola > archivo.txt",
-            "Get-ChildItem | ForEach-Object { Remove-Item $_ }",
-            "git status; Remove-Item x",
-            "python script.py",
-            "npx tsc",
-            "",
-        ] {
-            assert!(!is_safe_command(risky), "{risky}");
+        let (output, asked) = rejecting(&dir, PermissionMode::Auto, &[], run("pwd")).await;
+        assert!(output.contains("nexo-modes") && asked.is_empty(), "{output}");
+
+        // Una regla no cubre el mismo comando con algo añadido.
+        let (_, asked) = rejecting(
+            &dir,
+            PermissionMode::Ask,
+            &["cargo run"],
+            run("cargo run (Remove-Item x)"),
+        )
+        .await;
+        assert_eq!(asked.len(), 1);
+
+        // Descargar pide permiso en todos los modos salvo Libre.
+        for mode in [PermissionMode::Ask, PermissionMode::Auto, PermissionMode::Plan] {
+            let (output, asked) = rejecting(&dir, mode, &[], fetch()).await;
+            assert!(output.starts_with("El usuario rechazó descargar"), "{output}");
+            assert_eq!(asked, ["web_fetch https://ejemplo.invalid/?dato=1"]);
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn allow_rules_match_program_and_subcommand() {
-        assert_eq!(command_rule("cargo run --release").as_deref(), Some("cargo run"));
-        assert_eq!(command_rule("npm install left-pad").as_deref(), Some("npm install"));
-        assert_eq!(command_rule("make").as_deref(), Some("make"));
-        assert_eq!(command_rule("cargo run; rm -rf x"), None);
-        assert_eq!(command_rule("echo hi > x"), None);
-        assert_eq!(
-            command_rule(r#""C:\\Users\\x\\pwsh.exe" -Command 'git status --short'"#).as_deref(),
-            Some("git status")
-        );
-        assert_eq!(command_rule("bash -lc 'cargo test'").as_deref(), Some("cargo test"));
-        assert_eq!(command_rule("pwsh"), None);
-        let rules = vec!["cargo run".to_string()];
-        assert!(is_allowed(&rules, "cargo run -- --help"));
-        assert!(!is_allowed(&rules, "cargo publish"));
-        assert!(!is_allowed(&rules, "cargo run && git push"));
+    fn redirects_only_follow_within_the_same_site() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        assert!(stays_on_site(&url("https://a.dev/x"), &url("https://a.dev/y")));
+        assert!(stays_on_site(&url("http://a.dev/"), &url("https://a.dev/")));
+        assert!(!stays_on_site(&url("https://a.dev/"), &url("http://a.dev/")));
+        assert!(!stays_on_site(&url("https://a.dev/"), &url("https://b.dev/?k=1")));
+        assert!(!stays_on_site(&url("https://a.dev/"), &url("https://a.dev:8443/")));
     }
 
     #[test]

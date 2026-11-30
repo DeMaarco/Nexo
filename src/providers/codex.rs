@@ -22,6 +22,7 @@ use tokio::process::{Child, ChildStdin, Command};
 
 use super::*;
 use crate::db::models::{MessageBody, SavedPlanItem, StepKind, StepStatus, WorkStep};
+use crate::tools::command_policy::command_rule;
 
 /// Ajustes de un turno ejecutado por Codex.
 pub struct CodexTurnSettings {
@@ -740,7 +741,12 @@ async fn ask_request(
     events: &async_channel::Sender<AgentEvent>,
     kind: ApprovalKind,
 ) -> (bool, ApprovalRequest) {
+    let rule = match &kind {
+        ApprovalKind::Command { command, .. } => command_rule(command),
+        _ => None,
+    };
     let (request, response) = ApprovalRequest::new(kind);
+    let request = request.offering_always(rule);
     if events.send(AgentEvent::Approval(request.clone())).await.is_err() {
         return (false, request);
     }
@@ -781,20 +787,14 @@ async fn turn(
     let stored_messages = config.db.messages(&config.conversation_id)?;
     let notifications = codex.subscribe();
 
-    // Modos de Nexo → política de aprobación y sandbox de Codex.
-    let (approval_policy, sandbox) = match settings.permissions {
-        None => ("never", "read-only"),
-        Some(PermissionMode::Ask | PermissionMode::Plan) => ("untrusted", "read-only"),
-        Some(PermissionMode::Auto) => ("on-request", "workspace-write"),
-        Some(PermissionMode::Full) => ("never", "danger-full-access"),
-    };
+    let policy = codex_policy(settings.permissions);
     let cwd = settings.cwd.to_string_lossy().into_owned();
     let lean = config.db.setting(EXTENSIONS_KEY).as_deref() != Some("on");
     let mut thread_params = json!({
         "model": config.model,
         "cwd": cwd,
-        "approvalPolicy": approval_policy,
-        "sandbox": sandbox,
+        "approvalPolicy": policy.approval,
+        "sandbox": policy.sandbox,
     });
     let mut instructions = settings.instructions.unwrap_or_default();
     if lean && settings.permissions.is_some() {
@@ -879,7 +879,9 @@ async fn turn(
 
     let started = codex
         .request("turn/start", {
-            let mut params = json!({ "threadId": thread_id, "input": input });
+            // La política va en cada turno: Codex puede ignorar la de
+            // `thread/resume` si el hilo ya está cargado.
+            let mut params = turn_params(&thread_id, input, &policy);
             if let Some(effort) = &config.effort {
                 params["effort"] = Value::String(effort.clone());
             }
@@ -1228,6 +1230,38 @@ async fn turn(
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// Política de aprobación y sandbox de Codex para un modo de Nexo.
+struct CodexPolicy {
+    approval: &'static str,
+    /// Nombre del sandbox al crear o reanudar un hilo.
+    sandbox: &'static str,
+    /// El mismo sandbox, como lo pide `turn/start`.
+    sandbox_type: &'static str,
+}
+
+fn codex_policy(permissions: Option<PermissionMode>) -> CodexPolicy {
+    let (approval, sandbox, sandbox_type) = match permissions {
+        None => ("never", "read-only", "readOnly"),
+        Some(PermissionMode::Ask | PermissionMode::Plan) => ("untrusted", "read-only", "readOnly"),
+        Some(PermissionMode::Auto) => ("on-request", "workspace-write", "workspaceWrite"),
+        Some(PermissionMode::Full) => ("never", "danger-full-access", "dangerFullAccess"),
+    };
+    CodexPolicy {
+        approval,
+        sandbox,
+        sandbox_type,
+    }
+}
+
+fn turn_params(thread_id: &str, input: Vec<Value>, policy: &CodexPolicy) -> Value {
+    json!({
+        "threadId": thread_id,
+        "input": input,
+        "approvalPolicy": policy.approval,
+        "sandboxPolicy": { "type": policy.sandbox_type },
+    })
 }
 
 // ------------------------------------------------------------------ modo ligero
@@ -2041,6 +2075,26 @@ A = "1"
         assert!(context.contains("- Editando index.html"));
         assert!(!context.contains("Planning"));
         assert!(context.contains("se interrumpió"));
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn every_turn_carries_the_current_permissions() {
+        for (mode, approval, sandbox) in [
+            (None, "never", "readOnly"),
+            (Some(PermissionMode::Plan), "untrusted", "readOnly"),
+            (Some(PermissionMode::Ask), "untrusted", "readOnly"),
+            (Some(PermissionMode::Auto), "on-request", "workspaceWrite"),
+            (Some(PermissionMode::Full), "never", "dangerFullAccess"),
+        ] {
+            let params = turn_params("hilo", Vec::new(), &codex_policy(mode));
+            assert_eq!(params["approvalPolicy"], approval, "{mode:?}");
+            assert_eq!(params["sandboxPolicy"]["type"], sandbox, "{mode:?}");
+        }
     }
 }
 

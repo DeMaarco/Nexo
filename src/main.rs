@@ -5,6 +5,7 @@ mod providers;
 mod tools {
     pub mod chat_artifacts;
     pub mod code_harness;
+    pub mod command_policy;
     pub mod explore;
 }
 mod workspace {

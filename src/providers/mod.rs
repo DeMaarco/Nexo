@@ -666,7 +666,7 @@ impl PermissionMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::Ask => "Pide permiso para cada cambio y cada comando",
-            Self::Auto => "Edita y ejecuta lo seguro; pregunta por lo importante",
+            Self::Auto => "Edita sin preguntar; los comandos (salvo consultas de git) y la red piden permiso",
             Self::Full => "No pregunta nada. Úsalo sólo en proyectos de confianza",
             Self::Plan => "Sólo investiga y propone un plan; edita cuando lo apruebas",
         }
@@ -712,6 +712,8 @@ pub struct ApprovalRequest {
     hunks: Arc<std::sync::Mutex<Option<Vec<bool>>>>,
     /// Comandos: el usuario eligió «Permitir siempre».
     always: Arc<std::sync::atomic::AtomicBool>,
+    /// Regla que guardaría «Permitir siempre»; sin ella no se ofrece.
+    pub always_rule: Option<String>,
 }
 
 impl ApprovalRequest {
@@ -724,6 +726,7 @@ impl ApprovalRequest {
                 partial: false,
                 hunks: Arc::default(),
                 always: Arc::default(),
+                always_rule: None,
             },
             rx,
         )
@@ -732,6 +735,12 @@ impl ApprovalRequest {
     /// Permite aprobar sólo algunos bloques del diff.
     pub fn with_partial(mut self) -> Self {
         self.partial = true;
+        self
+    }
+
+    /// Ofrece «Permitir siempre» con esta regla.
+    pub fn offering_always(mut self, rule: Option<String>) -> Self {
+        self.always_rule = rule;
         self
     }
 

@@ -23,6 +23,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use super::codex::{headline, tail};
 use super::*;
 use crate::db::models::{MessageBody, SavedPlanItem, StepKind, StepStatus, WorkStep};
+use crate::workspace::fs_guard::FsGuard;
 
 const PROVIDER: ProviderKind = ProviderKind::GoogleAccount;
 
@@ -649,10 +650,76 @@ fn edit_diff(tool: &Value) -> (String, Vec<DiffLine>) {
     (paths.join(", "), lines)
 }
 
-fn inside(path: &str, root: &str) -> bool {
-    let normalize = |p: &str| native_path(p).trim_end_matches('\\').to_lowercase();
-    let (path, root) = (normalize(path), normalize(root));
-    path == root || path.starts_with(&format!("{root}\\"))
+/// Todas las rutas que toca una herramienta: las que anuncia y las de su diff.
+fn touched_paths(tool: &Value) -> Vec<String> {
+    let mut paths = tool_paths(tool);
+    paths.extend(
+        tool.get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("diff"))
+            .map(|c| native_path(c.get("path").and_then(Value::as_str).unwrap_or("?"))),
+    );
+    paths
+}
+
+/// Lo que se decide sin preguntar: `Some(true)` aprueba, `Some(false)` rechaza y
+/// `None` pregunta. Sin rutas, o con alguna dudosa, nunca se aprueba solo.
+fn auto_decision(
+    tool: &Value,
+    mode: Option<PermissionMode>,
+    guard: Option<&FsGuard>,
+) -> Option<bool> {
+    let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
+    if kind == "think" {
+        return Some(true);
+    }
+    // En Chat no se leen archivos, ni se sale a la red, ni se ejecuta nada.
+    let Some(mode) = mode else {
+        return Some(false);
+    };
+    if mode == PermissionMode::Full {
+        return Some(true);
+    }
+    let paths = touched_paths(tool);
+    let all = |allowed: fn(&FsGuard, &str) -> bool| {
+        !paths.is_empty() && guard.is_some_and(|g| paths.iter().all(|p| allowed(g, p)))
+    };
+    match kind {
+        "read" | "search" => all(FsGuard::allows_read).then_some(true),
+        // Salir a la red permite sacar datos: se pregunta.
+        "fetch" => None,
+        "execute" | "delete" | "move" if mode == PermissionMode::Plan => Some(false),
+        // En Plan no se toca el proyecto; fuera de él (el plan que guarda el
+        // propio agente) decide el usuario.
+        "edit" if mode == PermissionMode::Plan => guard
+            .is_some_and(|g| paths.iter().any(|p| g.allows_write(p)))
+            .then_some(false),
+        "edit" if mode == PermissionMode::Auto => all(FsGuard::allows_write).then_some(true),
+        _ => None,
+    }
+}
+
+/// La petición completa, para que el usuario vea todo lo que va a aprobar.
+fn approval_text(tool: &Value) -> String {
+    if tool.get("kind").and_then(Value::as_str) == Some("execute") {
+        return tool_command(tool);
+    }
+    let mut text = tool
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| describe_tool(tool));
+    for path in touched_paths(tool) {
+        text.push('\n');
+        text.push_str(&path);
+    }
+    if let Some(input) = tool.get("rawInput").filter(|v| !v.is_null()) {
+        text.push('\n');
+        text.push_str(&input.to_string());
+    }
+    text
 }
 
 async fn ask(
@@ -703,18 +770,10 @@ async fn decide_permission(
         return json!({ "outcome": { "outcome": "cancelled" } });
     }
     let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
-    let cwd = settings.cwd.to_string_lossy();
     let edits = matches!(kind, "edit" | "delete" | "move");
-    let in_workspace = tool_paths(tool).iter().all(|p| inside(p, &cwd));
-    let allow = match (kind, settings.permissions) {
-        ("read" | "search" | "fetch" | "think", _) => Some(true),
-        (_, None) => Some(false),
-        (_, Some(PermissionMode::Full)) => Some(true),
-        (_, Some(PermissionMode::Auto)) if edits && in_workspace => Some(true),
-        _ => None,
-    };
-    let (approved, always) = match allow {
-        Some(allow) => (allow, false),
+    let guard = FsGuard::new(&settings.cwd).ok();
+    let approved = match auto_decision(tool, settings.permissions, guard.as_ref()) {
+        Some(decision) => decision,
         None => {
             let kind = if edits {
                 let (path, diff) = edit_diff(tool);
@@ -730,24 +789,16 @@ async fn decide_permission(
                 }
             } else {
                 ApprovalKind::Command {
-                    command: match kind {
-                        "execute" => tool_command(tool),
-                        _ => describe_tool(tool),
-                    },
+                    command: approval_text(tool),
                     call_id: None,
                 }
             };
-            let (approved, request) = ask(cancel, events, kind).await;
-            (approved, request.always())
+            ask(cancel, events, kind).await.0
         }
     };
+    // Sólo permisos de un uso: nunca `allow_always`.
     if approved {
-        let choice = if always {
-            option(&["allow_always", "allow_once"])
-        } else {
-            option(&["allow_once", "allow_always"])
-        };
-        selected(choice)
+        selected(option(&["allow_once"]))
     } else {
         selected(option(&["reject_once", "reject_always"]))
     }
@@ -1301,9 +1352,74 @@ mod tests {
     }
 
     #[test]
-    fn paths_are_checked_against_the_workspace() {
+    fn nothing_doubtful_is_approved_without_asking() {
+        use PermissionMode::{Ask, Auto, Full, Plan};
         assert_eq!(native_path("/C:/Users/x/a.txt"), r"C:\Users\x\a.txt");
-        assert!(inside("/C:/Users/X/proj/src/a.rs", r"C:\Users\x\proj"));
-        assert!(!inside(r"C:\Users\x\project2\a.rs", r"C:\Users\x\proj"));
+        let dir = std::env::temp_dir().join(format!("nexo-acp-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let guard = FsGuard::new(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let tool = |kind: &str, paths: &[String]| {
+            let locations: Vec<Value> = paths.iter().map(|p| json!({ "path": p })).collect();
+            json!({ "kind": kind, "locations": locations })
+        };
+        let decide = |tool: &Value, mode| auto_decision(tool, mode, Some(&guard));
+        let inside = [at("src/a.rs")];
+        let escaping = [format!("{}\\..\\fuera.txt", dir.display())];
+
+        // Chat: sólo pensar.
+        for kind in ["read", "search", "fetch", "edit", "execute", "other"] {
+            assert_eq!(decide(&tool(kind, &inside), None), Some(false), "{kind}");
+        }
+        assert_eq!(decide(&tool("think", &[]), None), Some(true));
+
+        // Leer dentro del proyecto no pregunta; fuera, un `.env` o sin rutas, sí.
+        assert_eq!(decide(&tool("read", &inside), Some(Ask)), Some(true));
+        for paths in [&escaping[..], &[at(".env")][..], &[][..]] {
+            assert_eq!(decide(&tool("read", paths), Some(Auto)), None, "{paths:?}");
+        }
+        assert_eq!(decide(&tool("fetch", &inside), Some(Auto)), None);
+
+        // Supervisado: editar sólo si todas las rutas son claras y del proyecto.
+        assert_eq!(decide(&tool("edit", &inside), Some(Auto)), Some(true));
+        for paths in [&escaping[..], &[at(".GIT/hooks/x")][..], &[][..]] {
+            assert_eq!(decide(&tool("edit", paths), Some(Auto)), None, "{paths:?}");
+        }
+        let mut hidden = tool("edit", &inside);
+        hidden["content"] = json!([{ "type": "diff", "path": escaping[0], "newText": "x" }]);
+        assert_eq!(decide(&hidden, Some(Auto)), None);
+        for kind in ["delete", "move", "execute"] {
+            assert_eq!(decide(&tool(kind, &inside), Some(Auto)), None, "{kind}");
+        }
+
+        // Plan no cambia nada; Libre no pregunta.
+        for kind in ["edit", "delete", "move", "execute"] {
+            assert_eq!(decide(&tool(kind, &inside), Some(Plan)), Some(false), "{kind}");
+        }
+        assert_eq!(decide(&tool("execute", &[]), Some(Full)), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn approvals_never_grant_always() {
+        let settings = codex::CodexTurnSettings {
+            cwd: std::env::temp_dir(),
+            permissions: Some(PermissionMode::Full),
+            instructions: None,
+        };
+        let params = json!({
+            "toolCall": { "kind": "execute", "title": "x" },
+            "options": [
+                { "optionId": "siempre", "kind": "allow_always" },
+                { "optionId": "una", "kind": "allow_once" },
+            ],
+        });
+        let (events, _kept) = async_channel::unbounded();
+        let answer = decide_permission(&params, &settings, &Cancel::default(), &events).await;
+        assert_eq!(answer["outcome"]["optionId"], "una");
+        let mut only_always = params.clone();
+        only_always["options"] = json!([{ "optionId": "siempre", "kind": "allow_always" }]);
+        let answer = decide_permission(&only_always, &settings, &Cancel::default(), &events).await;
+        assert_eq!(answer["outcome"]["outcome"], "cancelled");
     }
 }

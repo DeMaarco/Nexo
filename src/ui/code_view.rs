@@ -392,8 +392,7 @@ impl CodeView {
         let Some(request) = self.pending.take() else {
             return;
         };
-        if let (ApprovalKind::Command { command, .. }, Some(guard)) = (&request.kind, &self.guard)
-            && let Some(rule) = code_harness::command_rule(command)
+        if let (Some(rule), Some(guard)) = (request.always_rule.clone(), &self.guard)
             && !self.allow_rules.contains(&rule)
         {
             self.allow_rules.push(rule);
@@ -988,12 +987,18 @@ impl CodeView {
                 ("Edición de archivo", label.into(), body)
             }
             ApprovalKind::Command { command, .. } => {
-                if let Some(rule) = code_harness::command_rule(command) {
+                if let Some(rule) = request.always_rule.clone() {
+                    // La regla es el comando exacto: el botón recorta los largos.
+                    let shown = if rule.chars().count() > 40 {
+                        format!("{}…", rule.chars().take(40).collect::<String>())
+                    } else {
+                        rule
+                    };
                     buttons.push(
                         action_button(
                             "approve-always",
                             icon::CHECK,
-                            format!("Permitir siempre «{rule}»").into(),
+                            format!("Permitir siempre «{shown}»").into(),
                             None,
                             cx.listener(|this, _, _, cx| this.respond_always(cx)),
                         )
@@ -1332,7 +1337,7 @@ impl CodeView {
                                     .flex_1()
                                     .font_family(theme::MONO)
                                     .text_color(theme::text())
-                                    .child(format!("{rule} …")),
+                                    .child(rule.clone()),
                             )
                             .child(
                                 icon_button(
