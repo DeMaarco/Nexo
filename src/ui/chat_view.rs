@@ -19,6 +19,7 @@ use gpui::{
 
 use crate::AppPaths;
 use crate::db::Db;
+use crate::db::rewind::Rewind;
 use crate::db::search::{self, SearchHit};
 use crate::db::models::{
     Artifact, ArtifactKind, Attachment, AttachmentKind, ChatWorkspace, Conversation,
@@ -151,6 +152,12 @@ pub struct ChatView {
     _copied_task: Option<Task<()>>,
     /// Conversaciones que aún esperan su título automático.
     untitled: HashSet<String>,
+    /// Edición o regeneración que espera confirmación.
+    confirm_rewind: Option<ConfirmRewind>,
+    /// El turno en curso ha fallado.
+    run_failed: bool,
+    /// Se marcó sin título al editar el primer mensaje.
+    rerun_added_untitled: bool,
     /// Con qué se genera el título del turno en curso (proveedor, clave, modelo).
     title_job: Option<(String, ProviderKind, String, String)>,
     _agent_task: Option<Task<()>>,
@@ -310,6 +317,9 @@ impl ChatView {
             copied: None,
             _copied_task: None,
             untitled: HashSet::new(),
+            confirm_rewind: None,
+            run_failed: false,
+            rerun_added_untitled: false,
             title_job: None,
             _agent_task: None,
         };
@@ -731,10 +741,12 @@ impl ChatView {
 
     fn open_conversation(&mut self, id: String, cx: &mut Context<Self>) {
         self.editing = None;
+        self.confirm_rewind = None;
         self.current = Some(id);
         self.error = None;
         self.notice = None;
         self.reload_messages(cx);
+        self.reopen_failed_edit(cx);
         cx.notify();
     }
 
@@ -1001,6 +1013,29 @@ impl ChatView {
             return;
         };
         let db = cx.global::<Db>().clone();
+        // Una sustitución que no se pudo cerrar se deshace antes de escribir más:
+        // si no, al recuperarla más tarde se llevaría también lo nuevo.
+        if let Some(id) = self.current.clone() {
+            match db.settle_rewind(&id, true) {
+                Ok(Rewind::Restored) => {
+                    self.reload_messages(cx);
+                    self.notice = Some(
+                        "Quedaba una respuesta sin cerrar: ha vuelto la conversación anterior. \
+                         Revísala y envía de nuevo"
+                            .into(),
+                    );
+                    self.reopen_failed_edit(cx);
+                    cx.notify();
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
 
         let title_source = if text.is_empty() {
             self.pending_attachments
@@ -1102,6 +1137,8 @@ impl ChatView {
         self.current = Some(conversation_id.clone());
         self.running_conversation = Some(conversation_id.clone());
         self.editing = None;
+        self.confirm_rewind = None;
+        self.run_failed = false;
         self.pending_text.clear();
         self.pending_progress = None;
         self.error = None;
@@ -1156,44 +1193,71 @@ impl ChatView {
 
     /// Vuelve a generar la respuesta a un mensaje del usuario, con el modelo
     /// elegido ahora; con `new_text`, reescribe antes ese mensaje. Lo posterior
-    /// a él se borra.
-    fn rerun_from(&mut self, message_id: String, new_text: Option<String>, cx: &mut Context<Self>) {
+    /// a él se sustituye: si incluye otros mensajes del usuario, antes se pide
+    /// confirmación (`confirmed`).
+    fn rerun_from(
+        &mut self,
+        message_id: String,
+        new_text: Option<String>,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_running() {
             return;
         }
         let Some(conversation_id) = self.current.clone() else {
             return;
         };
-        let Some(message) = self.messages.iter().find(|m| m.id == message_id).cloned() else {
+        let Some(pos) = self.messages.iter().position(|m| m.id == message_id) else {
             return;
         };
+        let message = self.messages[pos].clone();
+        let later = self.messages[pos + 1..]
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .count();
+        if later > 0 && !confirmed {
+            self.confirm_rewind = Some(ConfirmRewind {
+                conversation_id,
+                message_id,
+                edit: new_text.is_some(),
+                later,
+            });
+            cx.notify();
+            return;
+        }
+        self.confirm_rewind = None;
         let Some(run) = self.prepare_run(cx) else {
             return;
         };
         let db = cx.global::<Db>().clone();
-        if let Some(text) = new_text {
+        // Si es el primer mensaje, el título se rehace con el nuevo texto.
+        let first = self
+            .messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .is_some_and(|m| m.id == message.id);
+        let body = new_text.map(|text| {
             let mut body = message.body.clone();
-            body.text = text.clone();
-            if let Err(e) = db.update_message_body(&message.id, &body) {
-                self.error = Some(e);
-                cx.notify();
-                return;
-            }
-            // Si es el primer mensaje, el título se rehace con el nuevo texto.
-            let first = self.messages.iter().find(|m| m.role == Role::User);
-            if first.is_some_and(|m| m.id == message.id) && !text.is_empty() {
-                let _ = db.rename_conversation(
-                    &conversation_id,
-                    &text.chars().take(48).collect::<String>(),
-                );
-                self.untitled.insert(conversation_id.clone());
-            }
-        }
-        if let Err(e) = db.rewind_after(&conversation_id, &message.id) {
+            body.text = text;
+            body
+        });
+        let title: Option<String> = body
+            .as_ref()
+            .filter(|body| first && !body.text.is_empty())
+            .map(|body| body.text.chars().take(48).collect());
+        if let Err(e) = db.begin_rewind(
+            &conversation_id,
+            &message.id,
+            body.as_ref(),
+            title.as_deref(),
+        ) {
             self.error = Some(e);
             cx.notify();
             return;
         }
+        self.rerun_added_untitled =
+            title.is_some() && self.untitled.insert(conversation_id.clone());
         self.start_run(conversation_id, run, cx);
     }
 
@@ -1203,7 +1267,7 @@ impl ChatView {
             return;
         };
         if let Some(user) = self.messages[..pos].iter().rev().find(|m| m.role == Role::User) {
-            self.rerun_from(user.id.clone(), None, cx);
+            self.rerun_from(user.id.clone(), None, false, cx);
         }
     }
 
@@ -1219,10 +1283,15 @@ impl ChatView {
         self.edit_input.update(cx, |input, cx| input.set_text(text, cx));
         window.focus(&self.edit_input.focus_handle(cx));
         self.editing = Some(message_id);
+        self.confirm_rewind = None;
         cx.notify();
     }
 
     fn submit_edit(&mut self, cx: &mut Context<Self>) {
+        self.send_edit(false, cx);
+    }
+
+    fn send_edit(&mut self, confirmed: bool, cx: &mut Context<Self>) {
         let Some(message_id) = self.editing.clone() else {
             return;
         };
@@ -1231,12 +1300,123 @@ impl ChatView {
         if text.is_empty() && !has_attachments {
             return;
         }
-        self.rerun_from(message_id, Some(text), cx);
+        self.rerun_from(message_id, Some(text), confirmed, cx);
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
         self.editing = None;
+        self.confirm_rewind = None;
         cx.notify();
+    }
+
+    /// El texto de una edición que falló vuelve al editor en cuanto se ve su
+    /// chat, aunque entonces se estuviera mirando otro o se cerrara la app.
+    fn reopen_failed_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        if self.running_conversation.as_ref() == Some(&id) {
+            return;
+        }
+        let Ok(Some((message_id, text))) = cx.global::<Db>().take_rewind_draft(&id) else {
+            return;
+        };
+        if !self.messages.iter().any(|m| m.id == message_id) {
+            return;
+        }
+        self.edit_input
+            .update(cx, |input, cx| input.set_text(text, cx));
+        self.editing = Some(message_id);
+        self.notice = Some(
+            "Tu edición no obtuvo respuesta: la conversación está como antes y el texto sigue \
+             en el editor"
+                .into(),
+        );
+    }
+
+    /// El usuario acepta sustituir los turnos posteriores.
+    fn accept_rewind(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.confirm_rewind.take() else {
+            return;
+        };
+        if self.current.as_ref() != Some(&pending.conversation_id) {
+            return;
+        }
+        if !pending.edit {
+            self.rerun_from(pending.message_id, None, true, cx);
+        } else if self.editing.as_ref() == Some(&pending.message_id) {
+            // Se envía lo que haya ahora en el editor.
+            self.send_edit(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_rewind_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self
+            .confirm_rewind
+            .as_ref()
+            .filter(|p| self.current.as_ref() == Some(&p.conversation_id) && !self.is_running())?;
+        let lost = match pending.later {
+            1 => "1 mensaje tuyo posterior y sus respuestas".to_string(),
+            n => format!("{n} mensajes tuyos posteriores y sus respuestas"),
+        };
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .px(px(10.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .rounded(px(theme::RADIUS))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .child(label)
+        };
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .px(px(20.))
+                .pt(px(6.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(740.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS))
+                        .border_1()
+                        .border_color(theme::tint(theme::danger(), 0.45))
+                        .bg(theme::tint(theme::danger(), 0.07))
+                        .text_size(px(13.))
+                        .child(icon_glyph(icon::WARNING, 15., theme::danger()))
+                        .child(div().flex_1().min_w_0().child(format!(
+                            "Se borrarán {lost}. Sólo se recuperan si la respuesta nueva falla."
+                        )))
+                        .child(
+                            button("rewind-cancel", "Cancelar")
+                                .text_color(theme::muted())
+                                .hover(|s| s.bg(theme::raised()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_rewind = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("rewind-accept", "Continuar")
+                                .bg(theme::danger())
+                                .text_color(theme::on_accent())
+                                .hover(|s| s.opacity(0.88))
+                                .on_click(cx.listener(|this, _, _, cx| this.accept_rewind(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Copia un texto y marca el botón como «Copiado» un momento.
@@ -1425,11 +1605,37 @@ impl ChatView {
             AgentEvent::CommandOutput { command, output } => {
                 cx.emit(ChatViewEvent::CommandOutput { command, output })
             }
-            AgentEvent::Error(error) => self.error = Some(error),
+            AgentEvent::Error(error) => {
+                self.run_failed = true;
+                self.error = Some(error);
+            }
+            AgentEvent::Warning(warning) => self.error = Some(warning),
             AgentEvent::Finished => {
                 let stopped = self.cancel.take().is_some_and(|c| c.is_cancelled());
+                // Tras editar o regenerar: se queda la respuesta nueva o vuelve
+                // lo anterior.
+                let failed = std::mem::take(&mut self.run_failed);
+                let added_untitled = std::mem::take(&mut self.rerun_added_untitled);
+                let mut restored = false;
+                if let Some(id) = self.running_conversation.clone() {
+                    match cx.global::<Db>().settle_rewind(&id, failed) {
+                        Ok(Rewind::Restored) => {
+                            if added_untitled {
+                                self.untitled.remove(&id);
+                            }
+                            restored = true;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.error = Some(format!(
+                                "No se pudo recuperar la conversación anterior: {e}"
+                            ));
+                        }
+                    }
+                }
                 if let Some(job) = self.title_job.take()
                     && !stopped
+                    && !restored
                     && self.error.is_none()
                 {
                     self.untitled.remove(&job.0);
@@ -1447,6 +1653,13 @@ impl ChatView {
                 self.reload_conversations(cx);
                 if showing_run {
                     self.reload_messages(cx);
+                    if restored {
+                        self.notice = Some(
+                            "La respuesta nueva no llegó: la conversación vuelve a estar como antes"
+                                .into(),
+                        );
+                        self.reopen_failed_edit(cx);
+                    }
                 }
                 cx.emit(ChatViewEvent::Finished);
                 // El turno pudo gastar cuota del plan de ChatGPT.
@@ -3923,6 +4136,7 @@ impl Render for ChatView {
                     }))
                     .child(thread)
                     .children(self.render_plan(cx))
+                    .children(self.render_rewind_confirm(cx))
                     .child(self.render_composer(cx)),
             )
     }
@@ -3974,6 +4188,16 @@ fn turn_ends(messages: &[Message], running: Option<&str>) -> HashMap<String, Tur
     }
     close(&mut texts, last_assistant, true);
     ends
+}
+
+/// Una edición o regeneración que borraría turnos posteriores.
+struct ConfirmRewind {
+    conversation_id: String,
+    message_id: String,
+    /// Viene del editor (si no, es «Regenerar»).
+    edit: bool,
+    /// Mensajes del usuario que hay después.
+    later: usize,
 }
 
 /// Lo necesario para lanzar un turno.

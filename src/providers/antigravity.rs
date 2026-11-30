@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,57 @@ enum Incoming {
     Notification { method: String, params: Value },
     Request { id: Value, method: String, params: Value },
     Closed,
+}
+
+/// Una petición en curso: sus avisos y, al final, su respuesta. Antigravity
+/// manda los avisos antes de responder, pero aquí llegan por caminos distintos:
+/// con la respuesta en la mano todavía pueden quedar trozos de texto en la cola.
+struct PromptStream<F> {
+    prompt: Pin<Box<F>>,
+    messages: async_channel::Receiver<Incoming>,
+    finished: Option<Result<Value, String>>,
+}
+
+enum Next {
+    Message(Incoming),
+    /// La respuesta, cuando ya no quedan avisos por leer.
+    Done(Result<Value, String>),
+}
+
+impl<F: Future<Output = Result<Value, String>>> PromptStream<F> {
+    fn new(prompt: F, messages: async_channel::Receiver<Incoming>) -> Self {
+        Self {
+            prompt: Box::pin(prompt),
+            messages,
+            finished: None,
+        }
+    }
+
+    /// Se puede cancelar sin perder nada. Tras `Done` no se vuelve a llamar.
+    async fn next(&mut self) -> Next {
+        if self.finished.is_none() {
+            tokio::select! {
+                biased;
+                message = self.messages.recv() => return match message {
+                    Ok(message) => Next::Message(message),
+                    Err(_) => Next::Done(Err("Antigravity se cerró".into())),
+                },
+                result = &mut self.prompt => self.finished = Some(result),
+            }
+        }
+        // Sólo quedan por leer los avisos: un permiso que se pidiera ahora ya
+        // no tiene turno al que aplicarse.
+        while let Ok(message) = self.messages.try_recv() {
+            if matches!(message, Incoming::Notification { .. }) {
+                return Next::Message(message);
+            }
+        }
+        Next::Done(
+            self.finished
+                .take()
+                .unwrap_or_else(|| Err("Antigravity se cerró".into())),
+        )
+    }
 }
 
 struct Inner {
@@ -1088,7 +1140,7 @@ async fn turn(
         let params = json!({ "sessionId": session_id, "prompt": prompt_blocks(text, last_user) });
         async move { client.request("session/prompt", params).await }
     };
-    tokio::pin!(prompt);
+    let mut turn = PromptStream::new(prompt, notifications);
     let mut cancelled_at: Option<Instant> = None;
     let outcome: Result<Value, String> = loop {
         let message = tokio::select! {
@@ -1099,7 +1151,6 @@ async fn turn(
                 let _ = client.notify("session/cancel", json!({ "sessionId": session_id })).await;
                 continue;
             }
-            result = &mut prompt => break result,
             _ = tokio::time::sleep(Duration::from_secs(1)), if cancelled_at.is_some() => {
                 // Si no termina tras detenerlo, se deja de esperar.
                 if cancelled_at.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) {
@@ -1107,9 +1158,9 @@ async fn turn(
                 }
                 continue;
             }
-            message = notifications.recv() => match message {
-                Ok(message) => message,
-                Err(_) => break Err("Antigravity se cerró".into()),
+            next = turn.next() => match next {
+                Next::Message(message) => message,
+                Next::Done(result) => break result,
             },
         };
         let mut steps_changed = false;
@@ -1285,33 +1336,34 @@ pub async fn complete_text_with_effort(
             let params = json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": text }] });
             async move { client.request("session/prompt", params).await }
         };
-        tokio::pin!(prompt);
+        let mut turn = PromptStream::new(prompt, notifications);
         let mut answer = String::new();
         let result = loop {
-            tokio::select! {
-                result = &mut prompt => break result?,
-                message = notifications.recv() => match message {
-                    Ok(Incoming::Notification { method, params })
-                        if method == "session/update"
-                            && params.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str()) =>
+            let message = match turn.next().await {
+                Next::Message(message) => message,
+                Next::Done(result) => break result?,
+            };
+            match message {
+                Incoming::Notification { method, params }
+                    if method == "session/update"
+                        && params.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str()) =>
+                {
+                    if params.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                        == Some("agent_message_chunk")
+                        && let Some(chunk) = params.pointer("/update/content/text").and_then(Value::as_str)
                     {
-                        if params.pointer("/update/sessionUpdate").and_then(Value::as_str)
-                            == Some("agent_message_chunk")
-                            && let Some(chunk) = params.pointer("/update/content/text").and_then(Value::as_str)
-                        {
-                            answer.push_str(chunk);
-                        }
+                        answer.push_str(chunk);
                     }
-                    Ok(Incoming::Request { id, params, .. })
-                        if params.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str()) =>
-                    {
-                        client
-                            .respond(id, json!({ "outcome": { "outcome": "cancelled" } }))
-                            .await?;
-                    }
-                    Ok(Incoming::Closed) | Err(_) => return Err("Antigravity se cerró".to_string()),
-                    Ok(_) => {}
-                },
+                }
+                Incoming::Request { id, params, .. }
+                    if params.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str()) =>
+                {
+                    client
+                        .respond(id, json!({ "outcome": { "outcome": "cancelled" } }))
+                        .await?;
+                }
+                Incoming::Closed => return Err("Antigravity se cerró".to_string()),
+                _ => {}
             }
         };
         if answer.trim().is_empty() {
@@ -1328,6 +1380,41 @@ pub async fn complete_text_with_effort(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_end_of_a_reply_is_not_lost() {
+        let (tx, rx) = async_channel::unbounded();
+        let chunk = |text: &str| Incoming::Notification {
+            method: "session/update".into(),
+            params: json!({ "text": text }),
+        };
+        // Los últimos trozos y la respuesta llegan a la vez.
+        let prompt = async move {
+            tx.try_send(chunk("penúltimo")).unwrap();
+            tx.try_send(Incoming::Request {
+                id: json!(1),
+                method: "session/request_permission".into(),
+                params: Value::Null,
+            })
+            .unwrap();
+            tx.try_send(chunk("último")).unwrap();
+            tx.try_send(Incoming::Closed).unwrap();
+            Ok(json!({ "stopReason": "end_turn" }))
+        };
+        let mut turn = PromptStream::new(prompt, rx);
+        let mut texts = Vec::new();
+        let result = loop {
+            match turn.next().await {
+                Next::Message(Incoming::Notification { params, .. }) => {
+                    texts.push(params["text"].as_str().unwrap().to_string());
+                }
+                Next::Message(other) => panic!("sobra {other:?}"),
+                Next::Done(result) => break result,
+            }
+        };
+        assert_eq!(texts, ["penúltimo", "último"]);
+        assert_eq!(result.unwrap()["stopReason"], "end_turn");
+    }
 
     #[test]
     fn models_group_reasoning_variants() {

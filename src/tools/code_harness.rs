@@ -809,6 +809,7 @@ async fn apply_write(
     let reason = arg_str(ctx.call, "reason").unwrap_or("").to_string();
     let diff = compute_diff(old, new_content);
     let asked = ctx.mode() == PermissionMode::Ask;
+    let mut applied_diff = None;
     let mut final_content = new_content.to_string();
     let mut partial_note = String::new();
     if asked {
@@ -838,22 +839,17 @@ async fn apply_write(
                 accepted.len()
             );
             // La tarjeta muestra lo que de verdad se escribió.
-            let _ = ctx
-                .events
-                .send(AgentEvent::EditApplied {
-                    call_id: ctx.call.id.clone(),
-                    diff: compute_diff(old, &final_content),
-                })
-                .await;
+            applied_diff = Some(compute_diff(old, &final_content));
         }
     } else {
-        let _ = ctx
-            .events
-            .send(AgentEvent::EditApplied {
-                call_id: ctx.call.id.clone(),
-                diff,
-            })
-            .await;
+        applied_diff = Some(diff);
+    }
+    // Mientras se decidía, el usuario pudo guardar el archivo en su editor.
+    if !still_has(path, old_content) {
+        return Err(format!(
+            "{relative} cambió mientras se preparaba la edición. No se escribió nada para no \
+             pisar esos cambios: vuelve a leerlo y repite la edición."
+        ));
     }
     checkpoints::record(
         &ctx.call.id,
@@ -863,11 +859,31 @@ async fn apply_write(
         &relative,
         old_content,
         &final_content,
-    );
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| {
+        format!("No se pudo guardar el punto de restauración, así que no se escribió {relative}: {e}")
+    })?;
+    let written = match path.parent() {
+        Some(parent) => std::fs::create_dir_all(parent),
+        None => Ok(()),
     }
-    std::fs::write(path, &final_content).map_err(|e| e.to_string())?;
+    .and_then(|_| std::fs::write(path, &final_content));
+    if let Err(e) = written {
+        // Si el archivo quedó a medias, se conserva la copia anterior.
+        if still_has(path, old_content) {
+            checkpoints::discard(&ctx.call.id);
+        }
+        return Err(format!("No se pudo escribir {relative}: {e}"));
+    }
+    if let Some(diff) = applied_diff {
+        let _ = ctx
+            .events
+            .send(AgentEvent::EditApplied {
+                call_id: ctx.call.id.clone(),
+                diff,
+            })
+            .await;
+    }
     let (added, removed) = {
         let diff = TextDiff::from_lines(old, final_content.as_str());
         let mut counts = (0, 0);
@@ -886,12 +902,20 @@ async fn apply_write(
     ))
 }
 
+/// ¿Sigue el archivo exactamente como se leyó? (`None` = no existía).
+fn still_has(path: &Path, expected: Option<&str>) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => expected.is_some_and(|text| text.as_bytes() == bytes),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound && expected.is_none(),
+    }
+}
+
 async fn write_file(ctx: &Ctx<'_>) -> Result<String, String> {
     let requested = arg_str(ctx.call, "path").ok_or("Falta `path`")?;
     let new_content = arg_str(ctx.call, "new_content").ok_or("Falta `new_content`")?;
     let path = ctx.guard.resolve_for_write(requested)?;
     let old_content = if path.exists() {
-        Some(ctx.guard.read_text(requested)?.1)
+        Some(ctx.guard.read_text_for_edit(requested)?.1)
     } else {
         None
     };
@@ -929,7 +953,7 @@ async fn edit_file(ctx: &Ctx<'_>) -> Result<String, String> {
     let old = arg_str(ctx.call, "old_string").ok_or("Falta `old_string`")?;
     let new = arg_str(ctx.call, "new_string").ok_or("Falta `new_string`")?;
     let replace_all = ctx.call.arguments.get("replace_all").and_then(Value::as_bool) == Some(true);
-    let (path, content) = ctx.guard.read_text(requested)?;
+    let (path, content) = ctx.guard.read_text_for_edit(requested)?;
     let updated = replace_exact(&content, old, new, replace_all)?;
     apply_write(ctx, &path, Some(&content), &updated).await
 }
@@ -1707,6 +1731,96 @@ mod tests {
         assert_eq!((found[0].path.as_str(), found[0].line, found[0].column), ("src/app.ts", 4, 12));
         let go = "./main.go:7:2: fmt.Printf format %d has arg of wrong type";
         assert!(parse_diagnostics(go, true)[0].error);
+    }
+
+    /// Ejecuta `edit_file` sobre `a.txt` en Preguntar o Supervisado; antes de
+    /// aprobar, `meanwhile` puede tocar el archivo.
+    async fn edit_a_txt(
+        dir: &Path,
+        id: &str,
+        mode: PermissionMode,
+        meanwhile: impl FnOnce() + Send + 'static,
+    ) -> Result<String, String> {
+        checkpoints::init_for_tests();
+        let guard = FsGuard::new(dir).unwrap();
+        let mode = Arc::new(Mutex::new(mode));
+        let allow = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = async_channel::unbounded();
+        let approver = tokio::spawn(async move {
+            let mut meanwhile = Some(meanwhile);
+            while let Ok(event) = rx.recv().await {
+                if let AgentEvent::Approval(request) = event {
+                    if let Some(meanwhile) = meanwhile.take() {
+                        meanwhile();
+                    }
+                    request.respond(true);
+                }
+            }
+        });
+        let mut edit = call(
+            "edit_file",
+            json!({ "path": "a.txt", "old_string": "uno", "new_string": "dos" }),
+        );
+        edit.id = id.to_string();
+        let ctx = Ctx {
+            guard: &guard,
+            call: &edit,
+            mode: &mode,
+            turn: "t",
+            allow: &allow,
+            events: &tx,
+        };
+        let result = edit_file(&ctx).await;
+        drop(tx);
+        approver.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn edits_never_destroy_what_they_cannot_restore() {
+        let dir = std::env::temp_dir().join(format!("nexo-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        let id = || format!("edit-{}", uuid::Uuid::new_v4().simple());
+
+        // Un archivo en Windows-1252 no se toca: perdería la eñe.
+        std::fs::write(&file, b"uno a\xf1o\n").unwrap();
+        let error = edit_a_txt(&dir, &id(), PermissionMode::Auto, || {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("UTF-8"), "{error}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"uno a\xf1o\n");
+
+        // Cambios guardados mientras se decide: no se pisan.
+        std::fs::write(&file, "uno\n").unwrap();
+        let other = file.clone();
+        let error = edit_a_txt(&dir, &id(), PermissionMode::Ask, move || {
+            std::fs::write(other, "uno\nmis cambios\n").unwrap();
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("cambió"), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "uno\nmis cambios\n");
+
+        // Sin punto de restauración propio no se escribe.
+        std::fs::write(&file, "uno\n").unwrap();
+        let repeated = id();
+        edit_a_txt(&dir, &repeated, PermissionMode::Auto, || {})
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "dos\n");
+        std::fs::write(&file, "uno otra vez\n").unwrap();
+        let error = edit_a_txt(&dir, &repeated, PermissionMode::Auto, || {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("restauración"), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "uno otra vez\n");
+        assert_eq!(
+            checkpoints::get(&repeated).unwrap().before.as_deref(),
+            Some("uno\n")
+        );
+        checkpoints::discard(&repeated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

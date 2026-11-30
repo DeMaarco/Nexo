@@ -149,6 +149,21 @@ enum Status {
     Error(String),
 }
 
+/// Quita una imagen de la galería. El archivo sólo se borra si nada más lo usa
+/// (devuelve `true` si se conserva) y, si no se puede borrar, la imagen sigue en
+/// la galería.
+fn delete_gallery_image(db: &Db, id: &str, path: &str) -> Result<bool, String> {
+    let kept = db.image_file_used_elsewhere(path, id)?;
+    if !kept
+        && let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("No se pudo borrar el archivo de la imagen: {e}"));
+    }
+    db.delete_generated_image(id)?;
+    Ok(kept)
+}
+
 /// Trabajo de generación: desde el compositor, una variación o una ampliación.
 struct Job {
     /// Prompt que se guarda con la imagen.
@@ -954,10 +969,10 @@ impl ImagesView {
         let pos = ids.iter().position(|i| *i == image.id);
         let next = pos.and_then(|p| ids.get(p + 1).or_else(|| p.checked_sub(1).and_then(|q| ids.get(q))));
         let next = next.cloned();
-        let _ = std::fs::remove_file(&image.file_path);
-        if let Err(e) = cx.global::<Db>().delete_generated_image(&image.id) {
-            return self.set_status(Status::Error(e), cx);
-        }
+        let kept = match delete_gallery_image(cx.global::<Db>(), &image.id, &image.file_path) {
+            Ok(kept) => kept,
+            Err(e) => return self.set_status(Status::Error(e), cx),
+        };
         self.references.retain(|r| r.gallery_id.as_deref() != Some(image.id.as_str()));
         self.reload_gallery(cx);
         self.viewer = next.map(|id| Viewer {
@@ -965,7 +980,11 @@ impl ImagesView {
             confirm_delete: false,
             paint: None,
         });
-        self.status = Some(Status::Ok("Imagen borrada".into()));
+        self.status = Some(if kept {
+            Status::Info("Quitada de la galería. El archivo se conserva porque un chat lo usa".into())
+        } else {
+            Status::Ok("Imagen borrada".into())
+        });
         cx.notify();
     }
 
@@ -3228,6 +3247,82 @@ impl Render for ImagesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_an_image_keeps_what_a_chat_uses() {
+        use crate::db::models::{ArtifactKind, MessageBody, Role};
+
+        let dir = std::env::temp_dir().join(format!("nexo-gallery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let add = |id: &str, path: &std::path::Path| {
+            db.insert_generated_image(&GeneratedImage {
+                id: id.into(),
+                prompt: "p".into(),
+                provider: "openai".into(),
+                model: "m".into(),
+                file_path: path.to_string_lossy().into_owned(),
+                width: None,
+                height: None,
+                created_at: crate::db::now(),
+                options_json: None,
+                batch_id: None,
+                parent_id: None,
+                favorite: false,
+            })
+            .unwrap();
+        };
+        let left = || db.generated_images().unwrap().len();
+
+        // La usa un chat: sale de la galería, pero el archivo sigue.
+        let shared = dir.join("compartida.png");
+        std::fs::write(&shared, "x").unwrap();
+        add("a", &shared);
+        let chat = db
+            .create_conversation(crate::db::models::ConversationMode::Chat, "t", None)
+            .unwrap()
+            .id;
+        let message = |role| {
+            db.insert_message(&chat, role, &MessageBody::text("x"), None, None)
+                .unwrap()
+                .id
+        };
+        let user = message(Role::User);
+        let reply = message(Role::Assistant);
+        let path = shared.to_string_lossy().into_owned();
+        db.insert_artifact(&reply, ArtifactKind::Image, "foto", None, Some(&path))
+            .unwrap();
+        assert!(delete_gallery_image(&db, "a", &path).unwrap());
+        assert!(shared.exists());
+        assert_eq!(left(), 0);
+
+        // También si el mensaje está apartado a la espera de una respuesta.
+        add("a", &shared);
+        db.begin_rewind(&chat, &user, None, None).unwrap();
+        assert!(delete_gallery_image(&db, "a", &path).unwrap());
+        assert!(shared.exists());
+
+        // Sólo la usa la galería: se borra.
+        let alone = dir.join("sola.png");
+        std::fs::write(&alone, "x").unwrap();
+        add("b", &alone);
+        assert!(!delete_gallery_image(&db, "b", &alone.to_string_lossy()).unwrap());
+        assert!(!alone.exists());
+        assert_eq!(left(), 0);
+
+        // Ya no estaba en el disco: se quita igualmente.
+        add("c", &alone);
+        assert!(!delete_gallery_image(&db, "c", &alone.to_string_lossy()).unwrap());
+
+        // No se puede borrar: la imagen no desaparece de la galería.
+        let stuck = dir.join("carpeta.png");
+        std::fs::create_dir_all(&stuck).unwrap();
+        add("d", &stuck);
+        assert!(delete_gallery_image(&db, "d", &stuck.to_string_lossy()).is_err());
+        assert_eq!(left(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn mask_is_transparent_only_where_painted() {

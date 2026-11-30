@@ -5,6 +5,7 @@
 //! Se guardan como JSON en `<datos>/checkpoints/<id de llamada>.json`.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -109,15 +110,46 @@ fn location(call_id: &str) -> Option<PathBuf> {
     dir().map(|d| d.join(file_name(call_id)))
 }
 
-fn save(checkpoint: &Checkpoint) -> Result<(), String> {
+/// Guarda un checkpoint. Con `new`, falla si ya hay uno con ese nombre: nunca
+/// se pisa la copia de otra edición.
+fn save(checkpoint: &Checkpoint, new: bool) -> Result<(), String> {
     let path = location(&checkpoint.call_id).ok_or("Checkpoints sin inicializar")?;
     let json = serde_json::to_string(checkpoint).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if new {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    let mut file = options.open(&path).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(json.as_bytes()).and_then(|_| file.sync_all()) {
+        if new {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Err(e.to_string());
+    }
     forget(&checkpoint.call_id);
     Ok(())
 }
 
-/// Registra una edición a punto de escribirse.
+/// ¿Hay ya un checkpoint para esta llamada?
+pub fn exists(call_id: &str) -> bool {
+    location(call_id).is_some_and(|path| path.exists())
+}
+
+/// Quita el checkpoint de una edición que no llegó a escribirse.
+pub fn discard(call_id: &str) {
+    if let Some(path) = location(call_id) {
+        let _ = std::fs::remove_file(path);
+    }
+    forget(call_id);
+}
+
+/// Registra una edición a punto de escribirse. Si falla, no se debe escribir.
 pub fn record(
     call_id: &str,
     turn: &str,
@@ -126,7 +158,7 @@ pub fn record(
     relative: &str,
     before: Option<&str>,
     after: &str,
-) {
+) -> Result<(), String> {
     let checkpoint = Checkpoint {
         call_id: call_id.to_string(),
         turn: turn.to_string(),
@@ -138,7 +170,7 @@ pub fn record(
         created_at: chrono::Utc::now().to_rfc3339(),
         reverted: false,
     };
-    let _ = save(&checkpoint);
+    save(&checkpoint, true)
 }
 
 pub fn get(call_id: &str) -> Option<Checkpoint> {
@@ -183,10 +215,9 @@ pub fn revert(call_id: &str) -> Result<Checkpoint, String> {
         return Err("Esta edición ya está revertida".into());
     }
     let path = PathBuf::from(&checkpoint.path);
-    let current = std::fs::read(&path)
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
-    if current.as_deref() != Some(checkpoint.after.as_str()) {
+    // Byte a byte: cualquier otro cambio, aunque sea de codificación, cuenta.
+    let current = std::fs::read(&path).ok();
+    if current.as_deref() != Some(checkpoint.after.as_bytes()) {
         return Err(format!(
             "{} cambió después de esta edición; revierte antes las posteriores",
             checkpoint.relative
@@ -197,7 +228,7 @@ pub fn revert(call_id: &str) -> Result<Checkpoint, String> {
         None => std::fs::remove_file(&path).map_err(|e| e.to_string())?,
     }
     checkpoint.reverted = true;
-    save(&checkpoint)?;
+    save(&checkpoint, false)?;
     GENERATION.fetch_add(1, Ordering::SeqCst);
     Ok(checkpoint)
 }
@@ -216,6 +247,13 @@ pub fn revert_all(checkpoints: &[Checkpoint]) -> (usize, Vec<String>) {
     (done, errors)
 }
 
+/// Todas las pruebas comparten carpeta (sólo se puede fijar una vez): cada una
+/// usa identificadores propios y borra los suyos.
+#[cfg(test)]
+pub fn init_for_tests() {
+    init(std::env::temp_dir().join("nexo-test-checkpoints"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,22 +261,28 @@ mod tests {
     #[test]
     fn record_and_revert_in_order() {
         let base = std::env::temp_dir().join(format!("nexo-ckpt-{}", std::process::id()));
-        init(base.join("store"));
+        init_for_tests();
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let [c1, c2, c3] = ["c1", "c2", "c3"].map(|name| format!("{name}-{tag}"));
         let root = base.join("proj");
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("a.txt");
 
         std::fs::write(&file, "uno").unwrap();
-        record("c1", "t1", &root, &file, "a.txt", Some("uno"), "dos");
+        record(&c1, "t1", &root, &file, "a.txt", Some("uno"), "dos").unwrap();
         std::fs::write(&file, "dos").unwrap();
-        record("c2", "t1", &root, &file, "a.txt", Some("dos"), "tres");
+        record(&c2, "t1", &root, &file, "a.txt", Some("dos"), "tres").unwrap();
         std::fs::write(&file, "tres").unwrap();
         let nuevo = root.join("b.txt");
-        record("c3", "t1", &root, &nuevo, "b.txt", None, "hola");
+        record(&c3, "t1", &root, &nuevo, "b.txt", None, "hola").unwrap();
         std::fs::write(&nuevo, "hola").unwrap();
+        // Un identificador repetido no pisa la copia anterior.
+        assert!(exists(&c1));
+        assert!(record(&c1, "t2", &root, &file, "a.txt", Some("tres"), "x").is_err());
+        assert_eq!(get(&c1).unwrap().before.as_deref(), Some("uno"));
 
         // La primera no se puede revertir sola: el archivo cambió después.
-        assert!(revert("c1").is_err());
+        assert!(revert(&c1).is_err());
         let turn = last_turn(&root);
         assert_eq!(turn.len(), 3);
         let (done, errors) = revert_all(&turn);
@@ -246,6 +290,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "uno");
         assert!(!nuevo.exists());
         assert!(last_turn(&root).is_empty());
+        for id in [c1, c2, c3] {
+            discard(&id);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

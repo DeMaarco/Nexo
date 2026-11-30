@@ -1,4 +1,5 @@
 pub mod models;
+pub mod rewind;
 pub mod search;
 
 use std::path::Path;
@@ -102,6 +103,22 @@ CREATE TABLE IF NOT EXISTS model_prices (
     cached REAL NOT NULL,
     output REAL NOT NULL,
     PRIMARY KEY (provider, model)
+);
+
+-- Lo que se sustituyó al editar o regenerar un mensaje, hasta saber que la
+-- respuesta nueva ha llegado (ver `rewind.rs`).
+CREATE TABLE IF NOT EXISTS pending_rewinds (
+    conversation_id TEXT PRIMARY KEY,
+    backup TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+-- Texto de una edición que falló, para devolverlo al editor.
+CREATE TABLE IF NOT EXISTS rewind_drafts (
+    conversation_id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
 
 -- Hilo de Codex de cada conversación, para reanudarlo con su contexto
@@ -418,11 +435,13 @@ impl Db {
     /// Borra una conversación con sus mensajes, adjuntos y artefactos (en cascada).
     /// Devuelve las rutas de los adjuntos para borrar también los archivos copiados.
     pub fn delete_conversation(&self, id: &str) -> DbResult<Vec<String>> {
-        let files = self
+        let mut files: Vec<String> = self
             .attachments_for_conversation(id)?
             .into_iter()
             .map(|a| a.file_path)
             .collect();
+        // También los de los mensajes apartados que aún se podían recuperar.
+        files.extend(self.pending_rewind_files(Some(id)).unwrap_or_default());
         self.lock()
             .execute("DELETE FROM conversations WHERE id = ?1", params![id])
             .map_err(err)?;
@@ -587,45 +606,6 @@ impl Db {
             .execute("DELETE FROM messages WHERE id = ?1", params![id])
             .map_err(err)?;
         Ok(())
-    }
-
-    /// Borra los mensajes posteriores a `message_id` para volver a generar la
-    /// respuesta desde él (al editarlo o regenerar). El hilo de Codex se olvida
-    /// porque recuerda lo borrado, y el resumen también si cubría ese mensaje.
-    pub fn rewind_after(&self, conversation_id: &str, message_id: &str) -> DbResult<()> {
-        let messages = self.messages(conversation_id)?;
-        let pos = messages
-            .iter()
-            .position(|m| m.id == message_id)
-            .ok_or("El mensaje ya no existe")?;
-        let summary_covers = self
-            .summary(conversation_id)
-            .and_then(|s| messages.iter().position(|m| m.id == s.last_message_id))
-            .is_some_and(|end| end >= pos);
-        let conn = self.lock();
-        let tx = conn.unchecked_transaction().map_err(err)?;
-        for message in &messages[pos + 1..] {
-            tx.execute("DELETE FROM messages WHERE id = ?1", params![message.id])
-                .map_err(err)?;
-        }
-        tx.execute(
-            "DELETE FROM codex_threads WHERE conversation_id = ?1",
-            params![conversation_id],
-        )
-        .map_err(err)?;
-        tx.execute(
-            "DELETE FROM agent_sessions WHERE conversation_id = ?1",
-            params![conversation_id],
-        )
-        .map_err(err)?;
-        if summary_covers {
-            tx.execute(
-                "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
-                params![conversation_id],
-            )
-            .map_err(err)?;
-        }
-        tx.commit().map_err(err)
     }
 
     // ---------------------------------------------------------------- codex_threads
@@ -1067,6 +1047,22 @@ impl Db {
     }
 
     /// Quita una imagen de la galería (el archivo lo borra quien llama).
+    /// ¿Usa algo más el archivo de esta imagen de la galería? Un chat (también
+    /// en los mensajes que aún se pueden recuperar) u otra entrada.
+    pub fn image_file_used_elsewhere(&self, path: &str, gallery_id: &str) -> DbResult<bool> {
+        let used: bool = self
+            .lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE file_path = ?1)
+                     OR EXISTS(SELECT 1 FROM attachments WHERE file_path = ?1)
+                     OR EXISTS(SELECT 1 FROM generated_images WHERE file_path = ?1 AND id <> ?2)",
+                params![path, gallery_id],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        Ok(used || self.pending_rewind_files(None)?.iter().any(|f| f == path))
+    }
+
     pub fn delete_generated_image(&self, id: &str) -> DbResult<()> {
         self.lock()
             .execute("DELETE FROM generated_images WHERE id = ?1", params![id])

@@ -11,7 +11,7 @@ use super::*;
 
 const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 /// Prefijo para IDs generados localmente cuando la API no devuelve uno.
-const LOCAL_ID_PREFIX: &str = "local-";
+pub(super) const LOCAL_ID_PREFIX: &str = "local-";
 
 pub struct GeminiProvider {
     api_key: String,

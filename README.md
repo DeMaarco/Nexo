@@ -32,7 +32,7 @@
 - Adjuntos: imágenes, documentos y PDF.
 - **Gráficos y tarjetas del tiempo** dibujados por la propia app, y generación de imágenes sin salir de la conversación.
 - Indicador de contexto, compactado de conversaciones largas y panel de tareas.
-- Editar o regenerar un mensaje. Ojo: sustituye todo lo que venía después.
+- Editar o regenerar un mensaje. Sustituye lo que venía después: si hay más mensajes tuyos, pide confirmación, y si la respuesta nueva falla, recupera la conversación.
 
 ### 🧑‍💻 Código
 

@@ -260,8 +260,28 @@ impl FsGuard {
         buffer[..read].contains(&0)
     }
 
-    /// Lee un archivo de texto permitido.
+    /// Lee un archivo de texto permitido. Los bytes que no sean UTF-8 se
+    /// muestran como «�»: sirve para leer, no para volver a guardar.
     pub fn read_text(&self, requested: &str) -> Result<(PathBuf, String), String> {
+        let (path, bytes) = self.read_bytes(requested)?;
+        Ok((path, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Como `read_text`, para archivos que se van a modificar: exige UTF-8
+    /// válido, porque si no al guardar se perderían las tildes y las eñes.
+    pub fn read_text_for_edit(&self, requested: &str) -> Result<(PathBuf, String), String> {
+        let (path, bytes) = self.read_bytes(requested)?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            format!(
+                "{requested} no está en UTF-8 (quizá usa Windows-1252). No se ha modificado: \
+                 editarlo estropearía las tildes y las eñes. Pide al usuario que lo convierta \
+                 a UTF-8."
+            )
+        })?;
+        Ok((path, text))
+    }
+
+    fn read_bytes(&self, requested: &str) -> Result<(PathBuf, Vec<u8>), String> {
         let path = self.resolve_existing(requested)?;
         if path.is_dir() {
             return Err(format!("{requested} es una carpeta"));
@@ -270,7 +290,7 @@ impl FsGuard {
             return Err(format!("Archivo binario excluido: {requested}"));
         }
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        Ok((path, String::from_utf8_lossy(&bytes).into_owned()))
+        Ok((path, bytes))
     }
 
     /// Recorre archivos visibles (respeta `.gitignore` y las exclusiones por defecto).

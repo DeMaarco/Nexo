@@ -110,6 +110,11 @@ pub fn tokio_handle(cx: &App) -> tokio::runtime::Handle {
 fn main() {
     let paths = AppPaths::init().expect("inicializar carpetas en Documentos");
     let db = Db::open(&paths.database).expect("abrir la base de datos SQLite");
+    // Si la app se cerró mientras sustituía una respuesta, vuelve la anterior.
+    // El candado se conserva hasta salir.
+    let _instance = db
+        .recover_if_alone(&paths.database.with_extension("lock"))
+        .inspect_err(|e| eprintln!("No se pudo recuperar una conversación: {e}"));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -811,6 +811,8 @@ pub enum AgentEvent {
     /// El agente cambió el modo de permisos (plan aprobado).
     PermissionChanged(PermissionMode),
     Error(String),
+    /// Algo falló, pero el turno sigue adelante.
+    Warning(String),
     /// La conversación se compactó (hay un resumen nuevo).
     Compacted,
     /// Qué está haciendo el agente ahora (`None` = nada en concreto).
@@ -913,6 +915,77 @@ pub(crate) fn message_to_chat(
     }
 }
 
+/// Resultado de una herramienta de la que no quedó constancia (la app se cerró
+/// o falló mientras se ejecutaba).
+const INTERRUPTED_TOOL_RESULT: &str = "[La herramienta no llegó a terminar y no hay resultado. \
+    Comprueba su efecto antes de repetirla.]";
+
+/// Los proveedores rechazan un historial con una llamada sin resultado o un
+/// resultado sin llamada: los huecos se completan y los sueltos se descartan.
+fn close_pending_tool_calls(history: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut closed = Vec::with_capacity(history.len());
+    let mut messages = history.into_iter().peekable();
+    while let Some(message) = messages.next() {
+        // Un resultado que llega aquí no sigue a su llamada.
+        if message.role == Role::Tool {
+            continue;
+        }
+        let calls = message.tool_calls.clone();
+        closed.push(message);
+        if calls.is_empty() {
+            continue;
+        }
+        let mut results = Vec::new();
+        while let Some(result) = messages.next_if(|m| m.role == Role::Tool) {
+            results.push(result);
+        }
+        for call in calls {
+            let found = results
+                .iter()
+                .position(|r| r.tool_call_id.as_deref() == Some(call.id.as_str()));
+            closed.push(match found {
+                Some(index) => results.remove(index),
+                None => ChatMessage {
+                    role: Role::Tool,
+                    parts: vec![ContentPart::Text(INTERRUPTED_TOOL_RESULT.to_string())],
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(call.id),
+                    tool_name: Some(call.name),
+                },
+            });
+        }
+    }
+    closed
+}
+
+/// Identificadores de las llamadas que ya están en la conversación.
+fn used_call_ids(db: &Db, conversation_id: &str) -> std::collections::HashSet<String> {
+    db.messages(conversation_id)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|m| m.body.tool_calls)
+        .map(|call| call.id)
+        .collect()
+}
+
+/// El identificador de una llamada la une con su resultado y con su punto de
+/// restauración, y algunos modelos repiten los suyos («call_0»): se cambian.
+fn make_call_ids_unique(
+    calls: &mut [ToolCall],
+    used: &mut std::collections::HashSet<String>,
+    prefix: &str,
+) {
+    for call in calls {
+        if call.id.is_empty()
+            || used.contains(&call.id)
+            || crate::workspace::checkpoints::exists(&call.id)
+        {
+            call.id = format!("{prefix}{}", uuid::Uuid::new_v4().simple());
+        }
+        used.insert(call.id.clone());
+    }
+}
+
 /// Reconstruye el historial normalizado de una conversación desde SQLite. Si la
 /// conversación está compactada, empieza por el resumen y sigue con los
 /// mensajes posteriores a él.
@@ -930,10 +1003,12 @@ pub fn build_history(
         messages.drain(..=pos);
         Some(summary.summary)
     });
-    let mut history: Vec<ChatMessage> = messages
-        .into_iter()
-        .map(|message| message_to_chat(message, &attachments, supports_vision))
-        .collect();
+    let mut history = close_pending_tool_calls(
+        messages
+            .into_iter()
+            .map(|message| message_to_chat(message, &attachments, supports_vision))
+            .collect(),
+    );
     if let Some(summary) = summary {
         let text = format!("{}\n\n{summary}", context::SUMMARY_HEADER);
         // El historial debe empezar por el usuario: el resumen se une al primer
@@ -995,7 +1070,7 @@ async fn maybe_compact(
         Ok(false) => {}
         Err(error) => {
             let _ = events
-                .send(AgentEvent::Error(format!(
+                .send(AgentEvent::Warning(format!(
                     "No se pudo compactar el contexto: {error}"
                 )))
                 .await;
@@ -1101,10 +1176,19 @@ pub async fn run_agent(
         }
 
         drop(stream);
-        // Al detener a mitad, las llamadas a medio recibir se descartan y el
-        // texto recibido se guarda marcado como detenido.
-        if stopped {
+        // Al detener a mitad o si falla la respuesta, las llamadas recibidas se
+        // descartan: no se van a ejecutar y quedarían sin resultado. El texto
+        // detenido se guarda marcado como tal.
+        if stopped || error.is_some() {
             calls.clear();
+        }
+        if !calls.is_empty() {
+            let mut used = used_call_ids(&config.db, &config.conversation_id);
+            let prefix = match config.provider {
+                ProviderKind::Gemini => gemini::LOCAL_ID_PREFIX,
+                _ => "call_",
+            };
+            make_call_ids_unique(&mut calls, &mut used, prefix);
         }
         let mut assistant_id = None;
         if !text.is_empty() || !calls.is_empty() || stopped {
@@ -1172,4 +1256,82 @@ pub async fn run_agent(
         }
     }
     let _ = events.send(AgentEvent::Finished).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "read_file".to_string(),
+            arguments: serde_json::json!({}),
+            thought_signature: None,
+        }
+    }
+
+    fn message(role: Role, calls: &[&str], result_of: Option<&str>) -> ChatMessage {
+        ChatMessage {
+            role,
+            parts: vec![ContentPart::Text("x".to_string())],
+            tool_calls: calls.iter().map(|id| call(id)).collect(),
+            tool_call_id: result_of.map(str::to_string),
+            tool_name: result_of.map(|_| "read_file".to_string()),
+        }
+    }
+
+    fn shape(history: &[ChatMessage]) -> Vec<String> {
+        history
+            .iter()
+            .map(|m| match &m.tool_call_id {
+                Some(id) => format!("result {id}"),
+                None => format!("{} {}", m.role.as_str(), m.tool_calls.len()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn interrupted_tools_do_not_break_the_history() {
+        let history = close_pending_tool_calls(vec![
+            message(Role::User, &[], None),
+            message(Role::Assistant, &["a", "b"], None),
+            // Sólo llegó el resultado de la segunda.
+            message(Role::Tool, &[], Some("b")),
+            message(Role::User, &[], None),
+            // Un resultado sin llamada no se envía.
+            message(Role::Tool, &[], Some("suelto")),
+            // La app se cerró con la herramienta en marcha.
+            message(Role::Assistant, &["c"], None),
+        ]);
+        assert_eq!(
+            shape(&history),
+            [
+                "user 0",
+                "assistant 2",
+                "result a",
+                "result b",
+                "user 0",
+                "assistant 1",
+                "result c",
+            ]
+        );
+        assert_eq!(history[2].text(), INTERRUPTED_TOOL_RESULT);
+        assert_eq!(history[3].text(), "x");
+        // Repetir el arreglo no cambia nada.
+        assert_eq!(shape(&close_pending_tool_calls(history.clone())), shape(&history));
+    }
+
+    #[test]
+    fn repeated_call_ids_are_replaced() {
+        let mut used = std::collections::HashSet::from(["call_0".to_string()]);
+        let mut calls = [call("call_0"), call("nuevo"), call("nuevo"), call("")];
+        make_call_ids_unique(&mut calls, &mut used, "call_");
+        assert_eq!(calls[1].id, "nuevo");
+        let ids: std::collections::HashSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(!ids.contains("call_0"));
+        // OpenAI no admite identificadores de más de 40 caracteres.
+        assert!(calls.iter().all(|c| !c.id.is_empty() && c.id.len() <= 40));
+    }
 }
